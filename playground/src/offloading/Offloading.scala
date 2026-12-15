@@ -40,13 +40,14 @@ class Offloading(port0: Int = 0, port1: Int = 1) extends Module {
   val txBusy = Wire(Bool())
   val txRow = Wire(UInt(10.W))
   val wr = new WritePath(this)
+  val writeError = RegNext(wr.fault.code.orR, false.B)
   val rd = new ReadPath(this)
   txBusy := rd.txOutstanding
   txRow := rd.req.row
   ctrl.denied := wr.deny +& rd.deny
   ctrl.idle := wr.idle && rd.idle
   ctrl.fault := Mux(wr.fault.code.orR, wr.fault, rd.fault)
-  table.abort := ctrl.failed || wr.fault.code.orR
+  table.abort := ctrl.failed || writeError
 
   // Probe architectural events, not the contents of an uncommitted table row.
   debug_if.flow := Cat(rd.req.a.addr, wr.req.a.addr)

@@ -26,26 +26,25 @@ class GrantTable extends Module {
   val candidate = IO(Output(new Metadata))
   val done = IO(Output(Bool()))
   val error = IO(Output(UInt(3.W)))
-  val inspect = IO(Output(Bool()))
 
   val live = RegInit(0.U(1024.W))
   val draining = RegInit(0.U(1024.W))
   // A cleared row's BRAM payload is inaccessible. The first use starts at generation 1.
   val seen = RegInit(0.U(1024.W))
   val staged = RegInit(0.U(1024.W))
-  val idle :: fetch :: compare :: scan :: write :: publish :: Nil = Enum(6)
+  val idle :: fetch :: decode :: compare :: scan :: write :: publish :: Nil = Enum(7)
   val state = RegInit(idle)
   val pos = RegInit(0.U(5.W))
   val row = first + pos
   val bank = row(9)
   val slot = row(8, 0)
   val entry = Reg(new Metadata)
-  val validWord = Descriptor.valid(word, bank)
+  val validWord = RegNext(Descriptor.valid(word, bank))
   val scanAddr = RegInit(0.U(9.W))
   val serviceAddr = Mux(state === scan, scanAddr, slot)
   val service = Wire(Vec(2, new Metadata))
-  val scanValid = RegNext(state === scan, false.B)
-  val prev = RegNext(scanAddr)
+  val scanValid = ShiftRegister(state === scan, 2, false.B, true.B)
+  val prev = RegNext(RegNext(scanAddr))
   val conflict = Wire(Vec(2, Bool()))
   val pending = Wire(Vec(2, Bool()))
   val newRow = UIntToOH(row, 1024)
@@ -53,9 +52,9 @@ class GrantTable extends Module {
   for (b <- 0 until 2) {
     val mem = SyncReadMem(512, UInt(112.W))
     val store = state === write && bank === b.U
-    service(b) := mem.readWrite(serviceAddr, entry.asUInt,
-      state === fetch || state === scan || store, store).asTypeOf(new Metadata)
-    data(b) := mem.read(lookup(b).bits, lookup(b).valid).asTypeOf(new Metadata)
+    service(b) := RegNext(mem.readWrite(serviceAddr, entry.asUInt,
+      state === fetch || state === scan || store, store)).asTypeOf(new Metadata)
+    data(b) := RegNext(mem.read(lookup(b).bits, lookup(b).valid)).asTypeOf(new Metadata)
     val scanned = Cat(b.U(1.W), prev)
     val overlap = entry.base < service(b).end && service(b).base < entry.end
     conflict(b) := scanValid && (live | staged)(scanned) && overlap
@@ -65,11 +64,12 @@ class GrantTable extends Module {
     }
   }
   val old = service(bank)
+  val previouslySeen = RegNext(seen(row))
+  val existing = RegNext(live(row))
   active := live
   closing := draining
   cursor := pos
   candidate := entry
-  inspect := state === compare
   done := false.B
   error := 0.U
   def advance(): Unit = {
@@ -91,17 +91,20 @@ class GrantTable extends Module {
     is(fetch) {
       entry.base := word(63, 0)
       entry.length := Descriptor.length(word, bank)
+      state := decode
+    }
+    is(decode) {
       when(!validWord) { error := 2.U }
       state := compare
     }
     is(compare) {
-      when(live(row)) {
+      when(existing) {
         when(entry.base =/= old.base || entry.length =/= old.length) { error := 3.U }
         advance()
       }.elsewhen(ringConflict) {
         error := 6.U
       }.otherwise {
-        entry.generation := Mux(seen(row), old.generation + 1.U, 1.U)
+        entry.generation := Mux(previouslySeen, old.generation + 1.U, 1.U)
         scanAddr := 0.U
         state := Mux((live | staged | draining).orR, scan, write)
       }

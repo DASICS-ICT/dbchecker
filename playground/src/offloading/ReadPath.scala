@@ -8,7 +8,7 @@ import chisel3.util._
   */
 class ReadPath(top: Offloading) {
   import top.{ctrl, table, upstream, downstream, wr}
-  val free :: check :: lookup :: issue :: collect :: grant :: respond :: Nil = Enum(7)
+  val free :: bounds :: decode :: slots :: mask :: check :: lookup :: decide :: issue :: collect :: grant :: respond :: Nil = Enum(12)
   val state = RegInit(free)
   val req = Reg(new Request)
   val ring = new RingAccess(req, ctrl.rings)
@@ -17,18 +17,18 @@ class ReadPath(top: Offloading) {
   val deny = WireDefault(false.B)
   val txOutstanding = RegInit(false.B)
   val cursor = RegInit(0.U(8.W))
-  val offset = req.offset(cursor)
+  val offset = Reg(UInt(10.W))
   val beatRow = offset(9, 4)
   val buffer = Reg(Vec(33, Vec(16, UInt(8.W))))
   val response = RegInit(0.U(2.W))
   val stale = RegInit(false.B)
-  val closingNow = (table.close & ring.mask).orR
-  val retiring = ((table.closing | table.close) & ring.mask).orR
+  val closingNow = wr.closing && wr.ring.intersects(ring)
+  val retiring = (table.closing & ring.mask).orR || closingNow
   val tx = Mux(ctrl.rings(0).tx, ctrl.rings(0), ctrl.rings(1))
   val hit = table.active(req.row) && !table.close(req.row)
-  val validAtLookup = RegNext(hit)
+  val validAtLookup = RegEnable(hit, state === check)
   val access = table.data(1)
-  val pendingDD = wr.ddPending && wr.ring.mask(req.row)
+  val pendingDD = wr.classify || (wr.ddPending && wr.ring.contains(req.row))
   val q = table.lookup(1)
   q.valid := state === check && !ring.hit && req.tagged(tx, false) && hit && !pendingDD
   q.bits := req.row(8, 0)
@@ -38,7 +38,7 @@ class ReadPath(top: Offloading) {
     req.a := upstream.ar.bits
     req.admitted := ctrl.running
     req.source := top.source(upstream.ar.bits.id)
-    state := check
+    state := bounds
     cursor := 0.U
     response := 0.U
     stale := false.B
@@ -52,22 +52,30 @@ class ReadPath(top: Offloading) {
     fault.record(code, addr, Mux(ring.hit, ring.group, 65535.U), Mux(ring.hit, slot, 65535.U))
     reject()
   }
+  when(state === bounds) { state := decode }
+  when(state === decode) { state := slots }
+  when(state === slots) { state := mask }
+  when(state === mask) {
+    offset := req.aligned(3, 0)
+    state := check
+  }
   when(state === check) {
-    when(!req.admitted || ctrl.failed || wr.fault.code.orR) {
+    when(!req.admitted || ctrl.failed || top.writeError) {
       reject()
-    }.elsewhen(!req.validBurst || (ring.hit && !ring.valid)) {
+    }.elsewhen(!ring.burst || (ring.hit && !ring.valid)) {
       bad(4.U, ring.slot, req.addr)
     }.elsewhen(ring.hit) {
-      when(!retiring && !(wr.ddPending && (wr.ring.mask & ring.mask).orR)) { state := issue }
+      when(!retiring && !wr.classify && !(wr.ddPending && wr.ring.intersects(ring))) { state := issue }
     }.elsewhen(!req.tagged(tx, false) || !hit) {
       deny := true.B
       reject()
     }.elsewhen(!pendingDD) { state := lookup }
   }
-  when(state === lookup) {
-    when(ctrl.failed || wr.fault.code.orR) {
+  when(state === lookup) { state := decide }
+  when(state === decide) {
+    when(ctrl.failed || top.writeError) {
       reject()
-    }.elsewhen(!validAtLookup || !hit || !access.covers(req.addr, req.end)) {
+    }.elsewhen(!validAtLookup || !hit || !access.covers(req.addr, ring.end)) {
       deny := true.B
       reject()
     }.elsewhen(pendingDD) {
@@ -94,7 +102,7 @@ class ReadPath(top: Offloading) {
   val r = downstream.r.bits
   val last = cursor === req.a.len
   val malformed = r.id =/= req.a.id || r.last =/= last
-  val lanes = req.lanes(cursor)
+  val lanes = req.lanes(offset, cursor === 0.U)
   table.begin := false.B
   table.first := ring.first
   table.count := ring.count
@@ -113,12 +121,14 @@ class ReadPath(top: Offloading) {
       }
       response := err
     }
+    offset := offset + req.bytes
     when(r.last) {
+      offset := req.aligned(3, 0)
       cursor := 0.U
       when(malformed || response.orR || r.resp.orR) {
         reject(err)
       }.elsewhen(ring.hit) {
-        when(ctrl.failed || wr.fault.code.orR) { reject() }
+        when(ctrl.failed || top.writeError) { reject() }
           .otherwise { table.begin := true.B; state := grant }
       }.otherwise {
         state := respond
@@ -130,7 +140,7 @@ class ReadPath(top: Offloading) {
       val here = ring.slot + table.cursor
       bad(table.error, here, req.addr + (table.cursor << 4))
       when(table.error === 6.U) { fault.address := table.candidate.base }
-    }.elsewhen(ctrl.failed || wr.fault.code.orR) {
+    }.elsewhen(ctrl.failed || top.writeError) {
       reject()
     }.otherwise { state := respond }
   }
@@ -143,6 +153,7 @@ class ReadPath(top: Offloading) {
   upstream.r.bits.last := last
   upstream.r.bits.data := Mux(response.orR, 0.U, result & FillInterleaved(8, lanes))
   when(upstream.r.fire) {
+    offset := offset + req.bytes
     when(last) {
       state := free
       txOutstanding := false.B

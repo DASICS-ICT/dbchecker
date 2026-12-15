@@ -9,7 +9,7 @@ import chisel3.util._
   */
 class WritePath(top: Offloading) {
   import top.{ctrl, table, upstream, downstream}
-  val capture :: check :: verify :: lookup :: drain :: send :: waitB :: reply :: Nil = Enum(8)
+  val capture :: bounds :: decode :: slots :: check :: prepare :: verify :: lookup :: decide :: drain :: send :: waitB :: reply :: Nil = Enum(13)
   val state = RegInit(capture)
   val req = Reg(new Request)
   val ring = new RingAccess(req, ctrl.rings)
@@ -22,10 +22,12 @@ class WritePath(top: Offloading) {
   val response = RegInit(0.U(2.W))
   val fifo = Mem(256, new AxiWriteData(128))
   val cursor = RegInit(0.U(8.W))
-  val beat = fifo(cursor)
+  val raw = fifo(cursor)
+  val beat = RegEnable(raw, state === prepare)
   val last = req.a.len === cursor
-  val offset = req.offset(cursor)
-  val lanes = req.lanes(cursor)
+  val offset = Reg(UInt(10.W))
+  val lanes = Reg(UInt(16.W))
+  lanes := req.lanes(offset, cursor === 0.U)
   val lo = Reg(UInt(49.W))
   val hi = Reg(UInt(49.W))
   val any = RegInit(false.B)
@@ -36,7 +38,8 @@ class WritePath(top: Offloading) {
   val q = table.lookup(0)
   q.valid := false.B
   q.bits := req.row(8, 0)
-  table.close := 0.U
+  val close = WireDefault(0.U(1024.W))
+  table.close := RegNext(close, 0.U)
   table.retire := 0.U
   upstream.aw.ready := state === capture && !haveA
   upstream.w.ready := state === capture && !haveW
@@ -56,7 +59,7 @@ class WritePath(top: Offloading) {
     req.admitted := ctrl.running
   }
   when(state === capture && haveA && haveW) {
-    state := check
+    state := bounds
     cursor := 0.U
     response := 0.U
     partial := 0.U
@@ -64,8 +67,14 @@ class WritePath(top: Offloading) {
     awSent := false.B
     wSent := false.B
   }
-  val ddPending = haveA && haveW && ring.hit &&
-    (state === capture || state === check || state === verify)
+  when(state === bounds) { state := decode }
+  when(state === decode) { state := slots }
+  when(state === slots) { state := check }
+  val paired = (haveA || upstream.aw.fire) && (haveW || (upstream.w.fire && upstream.w.bits.last))
+  val classify = (paired && state === capture) || state === bounds ||
+    state === decode || state === slots
+  val ddPending = ring.hit && (state === check || state === prepare || state === verify)
+  val closing = RegNext(state === verify && last && ring.hit, false.B)
   def reject(): Unit = {
     response := 2.U
     state := reply
@@ -76,24 +85,31 @@ class WritePath(top: Offloading) {
   }
   when(state === check) {
     when(!req.admitted || ctrl.failed) { reject() }
-      .elsewhen(words =/= req.beats || !req.validBurst || (ring.hit && !ring.valid)) {
+      .elsewhen(words =/= req.beats || !ring.burst || (ring.hit && !ring.valid)) {
         bad(4.U, ring.slot)
-      }.otherwise { state := verify }
+      }.otherwise {
+        offset := req.aligned(3, 0)
+        state := prepare
+      }
   }
 
   // Aggregate actual strobed byte bounds, including narrow and unaligned INCR.
-  val line = Cat(req.addr(47, 4), 0.U(4.W)) +& (offset & ~15.U(offset.getWidth.W))
+  when(state === prepare) { state := verify }
+  val line = RegNext(Cat(req.addr(47, 4), 0.U(4.W)) +& (offset & ~15.U(10.W)))
   val firstByte = line + PriorityEncoder(beat.strb)
   val limit = line + (16.U(5.W) - PriorityEncoder(Reverse(beat.strb)))
   val nextLo = Mux(any, lo, firstByte)
   val nextHi = Mux(beat.strb.orR, limit, hi)
   val assembled = partial | (beat.data & FillInterleaved(8, lanes))
   val endSlot = (offset(3, 0) +& req.bytes) === 16.U
-  val slot = ring.slot + offset(8, 4)
-  val row = Cat(ring.q.tx, slot)
-  val hasDD = Mux(ring.q.tx, assembled(96), assembled(64))
-  val badRx = !ring.q.tx && (!assembled(65) || assembled(111, 96) > ring.q.capacity)
+  val slot = RegNext(ring.slot + offset(8, 4))
+  val row = Cat(ring.tx, slot)
+  val slotActive = RegNext(table.active(Cat(ring.tx, ring.slot + offset(8, 4))))
+  val hasDD = Mux(ring.tx, assembled(96), assembled(64))
+  val badRx = !ring.tx && (!assembled(65) || assembled(111, 96) > 2048.U)
   when(state === verify) {
+    state := prepare
+    offset := offset + req.bytes
     cursor := cursor + 1.U
     when(beat.strb.orR) {
       lo := nextLo
@@ -104,15 +120,15 @@ class WritePath(top: Offloading) {
     when(ctrl.failed) { reject() }
       .elsewhen((beat.strb & ~lanes).orR || (ring.hit && beat.strb =/= lanes)) {
         bad(4.U, slot)
-      }.elsewhen(ring.hit && endSlot && (!hasDD || !table.active(row))) {
+      }.elsewhen(ring.hit && endSlot && (!hasDD || !slotActive)) {
         bad(3.U, slot)
       }.elsewhen(ring.hit && endSlot && badRx) {
-        table.close := UIntToOH(row, 1024)
+        close := UIntToOH(row, 1024)
         bad(2.U, slot)
       }.elsewhen(last) {
         cursor := 0.U
         when(ring.hit) {
-          table.close := ring.mask
+          close := ring.mask
           state := drain
         }.elsewhen(!req.tagged(rx, true) || !table.active(req.row) || !(any || beat.strb.orR)) {
           deny := true.B
@@ -123,7 +139,8 @@ class WritePath(top: Offloading) {
         }
       }
   }
-  when(state === lookup) {
+  when(state === lookup) { state := decide }
+  when(state === decide) {
     when(ctrl.failed) { reject() }
       .elsewhen(!table.active(req.row) || !table.data(0).covers(lo, hi)) {
         deny := true.B
@@ -132,7 +149,7 @@ class WritePath(top: Offloading) {
   }
   // RX writes and DD share the one write context. TX reads have a separate
   // context and are outstanding until their final upstream R handshake.
-  val waitRead = top.txBusy && ring.mask(top.txRow)
+  val waitRead = top.txBusy && ring.contains(top.txRow)
   when(state === drain) {
     when(ctrl.failed) { reject() }
       .elsewhen(!waitRead) { state := send }
@@ -140,7 +157,7 @@ class WritePath(top: Offloading) {
   downstream.aw.bits := req.a
   downstream.aw.bits.addr := req.addr
   downstream.aw.valid := state === send && !awSent
-  downstream.w.bits := beat
+  downstream.w.bits := raw
   downstream.w.valid := state === send && !wSent
   when(state === send) {
     when(ring.hit) {

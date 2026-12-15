@@ -49,10 +49,9 @@ class Request extends Bundle {
   def end: UInt = aligned +& (beats << a.size)
   def validBurst: Bool = a.burst === 1.U && a.size <= 4.U && !a.lock &&
     (beats << a.size) <= 512.U && addr(47, 12) === (end - 1.U)(48, 12)
-  def offset(beat: UInt): UInt = aligned(3, 0) +& (beat << a.size)
-  def lanes(beat: UInt): UInt = {
-    val lo = Mux(beat === 0.U, addr(3, 0), offset(beat)(3, 0))
-    val hi = offset(beat)(3, 0) +& bytes
+  def lanes(offset: UInt, first: Bool): UInt = {
+    val lo = Mux(first, addr(3, 0), offset(3, 0))
+    val hi = offset(3, 0) +& bytes
     VecInit((0 until 16).map(i => lo <= i.U && i.U < hi)).asUInt
   }
   def tagged(q: RingConfig, write: Boolean): Bool = {
@@ -62,21 +61,30 @@ class Request extends Bundle {
   }
 }
 
+/** A request is held until its response is consumed. Stage the end address,
+  * region decode, slot bounds, and batch mask before issuing any AXI request.
+  */
 class RingAccess(req: Request, qs: Vec[RingConfig]) {
-  val group = qs(1).overlaps(req.addr, req.end)
-  val hit = group || qs(0).overlaps(req.addr, req.end)
+  val end = RegNext(req.end)
+  val burst = RegNext(req.validBurst)
+  val group = RegNext(qs(1).overlaps(req.addr, end))
+  val hit = group || RegNext(qs(0).overlaps(req.addr, end))
   val q = qs(group)
-  val valid = req.validBurst && req.index === 0.U && req.source === q.device &&
-    q.base <= req.addr && req.end <= q.end && req.addr(3, 0) === 0.U && req.end(3, 0) === 0.U
-  val slot = ((req.addr - q.base) >> 4)(8, 0)
-  val first = Cat(q.tx, slot)
-  val count = ((req.end - req.addr) >> 4)(5, 0)
-  val mask = (((1.U(33.W) << count) - 1.U)(31, 0) << first)(1023, 0)
+  val tx = RegNext(q.tx)
+  val valid = RegNext(req.index === 0.U && req.source === q.device &&
+    q.base <= req.addr && end <= q.end && req.addr(3, 0) === 0.U && end(3, 0) === 0.U)
+  val slot = RegNext(((req.addr - q.base) >> 4)(8, 0))
+  val first = Cat(tx, slot)
+  val count = RegNext(((end - req.addr) >> 4)(5, 0))
+  val mask = RegNext((((1.U(33.W) << count) - 1.U)(31, 0) << first)(1023, 0))
+  def contains(row: UInt): Bool = first <= row && row < (first +& count)
+  def intersects(that: RingAccess): Bool = first < (that.first +& that.count) &&
+    that.first < (first +& count)
 }
 
 object Descriptor {
   def inject(word: UInt, row: UInt): UInt =
-    Cat(word(127, 64), (row +& 1.U).pad(16), word(47, 0))
+    Cat(word(127, 64), Cat(0.U(5.W), row(9, 0) +& 1.U), word(47, 0))
 
   def length(word: UInt, tx: Bool): UInt = Mux(tx, word(79, 64), 2048.U)
   def valid(word: UInt, tx: Bool): Bool = {
