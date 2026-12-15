@@ -32,12 +32,14 @@ class GrantTable extends Module {
   // A cleared row's BRAM payload is inaccessible. The first use starts at generation 1.
   val seen = RegInit(0.U(1024.W))
   val staged = RegInit(0.U(1024.W))
-  val idle :: fetch :: decode :: compare :: scan :: write :: publish :: Nil = Enum(7)
+  val idle :: fetch :: decode :: compare :: reread :: scan :: write :: publish :: Nil = Enum(8)
   val state = RegInit(idle)
   val pos = RegInit(0.U(5.W))
-  val row = first + pos
-  val bank = row(9)
-  val slot = row(8, 0)
+  // A checked burst cannot cross a ring boundary. The bank stays
+  // constant for all slots, independent of the slot adder carry.
+  val bank = first(9)
+  val slot = first(8, 0) + pos
+  val row = Cat(bank, slot)
   val entry = Reg(new Metadata)
   val validWord = RegNext(Descriptor.valid(word, bank))
   val scanAddr = RegInit(0.U(9.W))
@@ -67,6 +69,7 @@ class GrantTable extends Module {
     }
   }
   val old = service(bank)
+  val same = RegNext(entry.base === old.base && entry.length === old.length)
   val previouslySeen = RegNext(seen(row))
   val existing = RegNext(live(row))
   active := live
@@ -102,8 +105,7 @@ class GrantTable extends Module {
     }
     is(compare) {
       when(existing) {
-        when(entry.base =/= old.base || entry.length =/= old.length) { error := 3.U }
-        advance()
+        state := reread
       }.elsewhen(ringConflict) {
         error := 6.U
       }.otherwise {
@@ -111,6 +113,10 @@ class GrantTable extends Module {
         scanAddr := 0.U
         state := Mux((live | staged | draining).orR, scan, write)
       }
+    }
+    is(reread) {
+      when(!same) { error := 3.U }
+      advance()
     }
     is(scan) {
       // A closing conflict must be rechecked after the independent B channel retires.

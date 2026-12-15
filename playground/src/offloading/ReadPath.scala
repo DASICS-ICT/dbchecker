@@ -22,7 +22,8 @@ class ReadPath(top: Offloading) {
   val buffer = Reg(Vec(33, Vec(16, UInt(8.W))))
   val response = RegInit(0.U(2.W))
   val stale = RegInit(false.B)
-  val closingNow = wr.closing && wr.ring.intersects(ring)
+  // Both slot ranges have settled before a write reaches its final beat.
+  val closingNow = wr.closing && RegNext(wr.ring.intersects(ring))
   val retiring = (table.closing & ring.mask).orR || closingNow
   val tx = Mux(ctrl.rings(0).tx, ctrl.rings(0), ctrl.rings(1))
   // The request is stable throughout decode, lookup and admission.
