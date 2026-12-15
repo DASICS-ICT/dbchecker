@@ -44,7 +44,7 @@ class Offloading(port0: Int = 0, port1: Int = 1) extends Module {
   val rd = new ReadPath(this)
   txBusy := rd.txOutstanding
   txRow := rd.req.row
-  ctrl.denied := wr.deny +& rd.deny
+  ctrl.denied := RegNext(wr.deny +& rd.deny, 0.U(2.W))
   ctrl.idle := wr.idle && rd.idle
   ctrl.fault := Mux(wr.fault.code.orR, wr.fault, rd.fault)
   table.abort := ctrl.failed || writeError

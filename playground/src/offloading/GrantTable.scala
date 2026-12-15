@@ -45,6 +45,9 @@ class GrantTable extends Module {
   val service = Wire(Vec(2, new Metadata))
   val scanValid = ShiftRegister(state === scan, 2, false.B, true.B)
   val prev = RegNext(RegNext(scanAddr))
+  // Register both bank comparisons before the fault and publication logic.
+  // The last indication must have exactly the same latency as a conflict.
+  val scanLast = RegNext(scanValid && prev.andR, false.B)
   val conflict = Wire(Vec(2, Bool()))
   val pending = Wire(Vec(2, Bool()))
   val newRow = UIntToOH(row, 1024)
@@ -57,8 +60,8 @@ class GrantTable extends Module {
     data(b) := RegNext(mem.read(lookup(b).bits, lookup(b).valid)).asTypeOf(new Metadata)
     val scanned = Cat(b.U(1.W), prev)
     val overlap = entry.base < service(b).end && service(b).base < entry.end
-    conflict(b) := scanValid && (live | staged)(scanned) && overlap
-    pending(b) := scanValid && draining(scanned) && overlap
+    conflict(b) := RegNext(scanValid && (live | staged)(scanned) && overlap, false.B)
+    pending(b) := RegNext(scanValid && draining(scanned) && overlap, false.B)
     when(store && lookup(b).valid && lookup(b).bits === slot) {
       assert(!live(row)) // A concurrent lookup cannot consume an unpublished row.
     }
@@ -116,7 +119,7 @@ class GrantTable extends Module {
         error := 6.U
       }.elsewhen(pending.asUInt.orR) {
         state := fetch
-      }.elsewhen(scanValid && prev.andR) {
+      }.elsewhen(scanLast) {
         state := write
       }
     }

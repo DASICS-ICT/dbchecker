@@ -10,8 +10,11 @@ report_timing_summary -file synth_timing.rpt
 report_timing -max_paths 30 -nworst 1 -file synth_paths.rpt
 opt_design
 place_design
-phys_opt_design
-route_design
+phys_opt_design -directive AggressiveExplore
+route_design -directive Explore
+if {[get_property SLACK [get_timing_paths -delay_type max -max_paths 1]] < 0} {
+    phys_opt_design
+}
 report_route_status -file route.rpt
 report_timing_summary -file timing.rpt
 report_timing -max_paths 30 -nworst 1 -file paths.rpt

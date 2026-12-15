@@ -50,7 +50,9 @@ class Control extends Module {
   val rValid = RegInit(false.B)
   val read = Reg(new AxiLiteReadData(32))
   val ra = bus.ar.bits.addr
-  bus.ar.ready := !rValid
+  // A denial reaches the counter one cycle after the data decision.
+  // A concurrent counter read must observe that increment.
+  bus.ar.ready := !rValid && !denied.orR
   bus.r.valid := rValid
   bus.r.bits := read
   when(bus.r.fire) { rValid := false.B }

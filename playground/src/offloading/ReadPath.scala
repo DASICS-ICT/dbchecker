@@ -25,10 +25,12 @@ class ReadPath(top: Offloading) {
   val closingNow = wr.closing && wr.ring.intersects(ring)
   val retiring = (table.closing & ring.mask).orR || closingNow
   val tx = Mux(ctrl.rings(0).tx, ctrl.rings(0), ctrl.rings(1))
-  val hit = table.active(req.row) && !table.close(req.row)
+  // The request is stable throughout decode, lookup and admission.
+  val row = RegNext(req.row)
+  val hit = table.active(row) && !table.close(row)
   val validAtLookup = RegEnable(hit, state === check)
   val access = table.data(1)
-  val pendingDD = wr.classify || (wr.ddPending && wr.ring.contains(req.row))
+  val pendingDD = wr.classify || (wr.ddPending && wr.ring.contains(row))
   val q = table.lookup(1)
   q.valid := state === check && !ring.hit && req.tagged(tx, false) && hit && !pendingDD
   q.bits := req.row(8, 0)
@@ -108,7 +110,9 @@ class ReadPath(top: Offloading) {
   table.count := ring.count
   table.stale := stale || closingNow
   table.word := buffer(table.cursor.pad(6)).asUInt
-  table.ringConflict := ctrl.rings.map(_.overlaps(table.candidate.base, table.candidate.end)).reduce(_ || _)
+  // The candidate is loaded at fetch, then compared after decode.
+  table.ringConflict := RegNext(ctrl.rings.map(
+    _.overlaps(table.candidate.base, table.candidate.end)).reduce(_ || _))
   when(downstream.r.fire) {
     for (i <- 0 until 16) {
       when(lanes(i) && !response.orR) { buffer(beatRow)(i) := r.data(8*i+7, 8*i) }
