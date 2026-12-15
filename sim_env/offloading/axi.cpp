@@ -8,6 +8,12 @@
 #include <iostream>
 #include <string>
 #include <vector>
+#ifdef PMD_ABI
+#include "ixgbe_offloading_ctrl.h"
+#endif
+#ifndef DEVICE
+#define DEVICE 42
+#endif
 
 #define U(x) dut.s_axi_io_rx_##x
 #define M(x) dut.m_axi_io_rx_##x
@@ -74,7 +80,7 @@ void config(int n = 512, bool both = true, bool swap = false, unsigned high = 0)
     reset();
     CHECK(reg(4) == 0);
     for (int tx = 0; tx <= int(both); ++tx) {
-        uint32_t values[] = {42, uint32_t(tx ? TX : RX), high, unsigned(n * 16),
+        uint32_t values[] = {DEVICE, uint32_t(tx ? TX : RX), high, unsigned(n * 16),
                              unsigned(tx + 1), tx ? 0u : 2048u};
         for (int i = 0; i < 6; ++i) {
             unsigned offset = 0x100 + 32 * (tx ^ swap) + 4*i;

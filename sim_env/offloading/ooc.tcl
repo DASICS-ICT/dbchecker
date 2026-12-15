@@ -7,10 +7,12 @@ synth_design -mode out_of_context -part $part -top dbchecker_wrapper
 create_clock -name pl_clk1 -period 4.000 [get_ports clock]
 report_utilization -file utilization.rpt
 report_timing_summary -file synth_timing.rpt
+report_timing -max_paths 30 -nworst 1 -file synth_paths.rpt
 opt_design
 place_design
 phys_opt_design
 route_design
 report_route_status -file route.rpt
 report_timing_summary -file timing.rpt
+report_timing -max_paths 30 -nworst 1 -file paths.rpt
 report_utilization -file routed_utilization.rpt

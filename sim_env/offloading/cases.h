@@ -1,5 +1,32 @@
 // Independent checks on the observable ordering of the AXI channels.
 void tests() {
+#ifdef PMD_ABI
+    reset();
+    const offloading_io io{
+        nullptr,
+        [](void*, unsigned off) { return reg(off); },
+        [](void*, unsigned off, unsigned val) { mmio(off, val); },
+        []() { tick(); }, [](unsigned) { tick(); }
+    };
+    offloading_ring rx{RX,512,2048}, tx{TX,512,0};
+    CHECK(offloading_program(&io, DEVICE, nullptr, nullptr) == -EINVAL);
+    CHECK(offloading_program(&io, DEVICE, &rx, &tx) == 0);
+    CHECK(offloading_program(&io, DEVICE, &rx, &tx) == -EBUSY);
+    fetch(RX, desc(BASE), desc(RP));
+    sendWrite(RP, {13,12,11,10});
+    sendWrite(RX, rxdd);
+    fetch(TX, desc(TBASE,64), desc(TP,64));
+    ar(TP); memoryAR(); memoryR({3,4,5,6}); r({3,4,5,6});
+    sendWrite(TX, txdd);
+    CHECK(reg(24) == 0);
+    CHECK(offloading_halt(&io) == 0);
+    CHECK(offloading_command(&io, 4, OFF_IDLE) == 0);
+    CHECK(offloading_program(&io, DEVICE, &rx, nullptr) == 0);
+    sendWrite(RX, rxdd, false); fault(3);
+    CHECK(offloading_halt(&io) == 0);
+    CHECK(offloading_command(&io, 4, OFF_IDLE) == 0);
+    std::cout << "PASS PMD MMIO start, RX, TX, halt, fault recovery\n";
+#endif
     config(512, false);
     sendWrite(RP, {}, false);
     CHECK(reg(24) == 0);
@@ -107,6 +134,33 @@ void tests() {
     sendWrite(RP+31*(TAG+2048), {}, false);
     CHECK(reg(24) == 2);
     std::cout << "PASS all-or-nothing fetch and 32-slot completion\n";
+
+    // Fill every physical row independently of the driver's one-empty-slot policy.
+    config(); start();
+    for (unsigned tx = 0; tx < 2; ++tx) {
+        u64 base = tx ? 0x800000 : 0x400000;
+        unsigned len = tx ? 64 : 0;
+        for (int chunk = 0; chunk < 512; chunk += 32) {
+            ar((tx ? TX : RX) + chunk*16,4,32);
+            memoryAR();
+            for (int j = 0; j < 32; ++j)
+                memoryR(desc(base + 2048*(chunk+j),len), j == 31);
+            for (int j = 0; j < 32; ++j) {
+                u64 slot = chunk+j, tag = tx*512 + slot + 1;
+                r(desc(tag*TAG + base + 2048*slot, len),j == 31);
+            }
+        }
+    }
+    for (unsigned slot = 0; slot < 512; ++slot) {
+        sendWrite((slot+1)*TAG + 0x400000 + slot*2048, {slot,0,0,0});
+        ar((slot+513)*TAG + 0x800000 + slot*2048);
+        memoryAR(); memoryR({slot,0,0,0}); r({slot,0,0,0});
+    }
+    CHECK(reg(24) == 0);
+    sendWrite(TX+511*16,txdd);
+    ar(TX+511*16); memoryAR(); memoryR(desc(0x400000+511*2048,64));
+    r({},true,2); fault(6);
+    std::cout << "PASS 1024 active slots, all row addresses, cross-bank conflict\n";
 
     config(); start();
     fetch(TX, desc(TBASE,64), desc(TP,64));
