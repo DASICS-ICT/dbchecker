@@ -57,6 +57,23 @@ class TestModel(unittest.TestCase):
                 self.assertIsNone(m.data(43, p, 1, q.kind == RX))
             self.assertEqual(len(m.entries), 2*n)
 
+    def test_expanded_reads(self):
+        m = Checker(*rings())
+        base = 0x107339a80
+        raw = descriptor(TX, base, 1500)
+        tp = int.from_bytes(m.fetch(42, 0x110000, raw)[:8], 'little')
+        fill = bytes(range(1, 97))
+        out = m.read_burst(42, tp + 1408, 6, 16, fill)
+        self.assertEqual(out, fill[:92] + b'\x00' * 4)
+        self.assertIsNone(m.read_burst(42, tp + 1408, 7, 16, bytes(112)))
+        self.assertIsNone(m.data(42, tp + 1500, 4, False, beat=4))
+        m.response(m.complete(42, 0x110000, done(TX)))
+        tp2 = int.from_bytes(m.fetch(42, 0x110000, descriptor(TX, 0x300087, 12))[:8], 'little')
+        both = m.read_burst(42, tp2 - 7, 2, 16, bytes([0xff]) * 32)
+        self.assertEqual(both, b'\x00' * 7 + b'\xff' * 12 + b'\x00' * 13)
+        self.assertIsNone(m.data(42, tp2 - 23, 16, False, beat=16))
+        self.assertEqual(m.denied, 3)
+
 
 if __name__ == '__main__':
     unittest.main()

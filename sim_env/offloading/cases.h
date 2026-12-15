@@ -111,9 +111,28 @@ void tests() {
     Word ones{~0u,~0u,~0u,~0u};
     memoryR(ones,false); memoryR(ones);
     r(laneWord(ones,0x80),false); r(laneWord(ones,0xff00));
-    ar(TP+7,3,3); r({},false,2); r({},false,2); r({},true,2);
-    CHECK(reg(24) == 4 && reg(4) == 1);
-    std::cout << "PASS sparse WSTRB and unaligned burst bounds\n";
+    ar(TP+7,3,3); memoryAR();
+    memoryR(ones,false); memoryR(ones,false); memoryR(ones);
+    r(laneWord(ones,0x80),false); r(laneWord(ones,0xff00),false); r(laneWord(ones,0x0007));
+    ar(TP,4,2); memoryAR();
+    memoryR(ones,false); memoryR(ones);
+    r(laneWord(ones,0xff80),false); r(laneWord(ones,0x0007));
+    ar(TP+7,3,4); r({},false,2); r({},false,2); r({},false,2); r({},true,2);
+    ar(TP-16,4,1); r({},true,2);
+    sendWrite(TX, txdd);
+    u64 pbase = 0x107339a80ull, ptp = 513 * TAG + pbase;
+    fetch(TX, desc(pbase,1500), desc(ptp,1500));
+    for (auto [off, beats] : std::array<std::pair<u64,int>,4>{{{0,32},{512,32},{1024,24},{1408,6}}}) {
+        ar(ptp + off, 4, beats); memoryAR();
+        for (int i = 0; i < beats; ++i) memoryR(ones, i + 1 == beats);
+        for (int i = 0; i < beats; ++i)
+            r(off == 1408 && i == 5 ? laneWord(ones, 0x0fff) : ones, i + 1 == beats);
+    }
+    ar(ptp + 1408, 4, 7);
+    for (int i = 0; i < 7; ++i) r({}, i == 6, 2);
+    ar(ptp + 1500, 2, 1); r({}, true, 2);
+    CHECK(reg(24) == 7 && reg(4) == 1);
+    std::cout << "PASS sparse WSTRB and beat-expanded TX read masking\n";
 
     // Cycles from the accepted input to first output valid, excluding
     // channel stalls. Hold one grant open to exercise overlap checking.

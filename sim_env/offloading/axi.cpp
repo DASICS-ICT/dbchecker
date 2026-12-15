@@ -224,12 +224,18 @@ void replayPMD(const char* path) {
         sendWrite(rp, {slot,1,2,3});
         ar(tp + length-1, 0); memoryAR(); memoryR({}); r({});
         ar(tp + length, 0); r({},true,2);
+        Word ones{~0u,~0u,~0u,~0u};
+        u64 tailBeat = (tp + length - 1) & ~15ull;
+        unsigned rem = (txBase + length) % 16;
+        ar(tailBeat, 4, 1); memoryAR(); memoryR(ones);
+        r(laneWord(ones, rem ? (1u << rem) - 1 : 0xffffu));
+        ar(tailBeat + 16, 4, 1); r({}, true, 2);
         sendWrite(RX + slot*16, {0,0,3,length});
         sendWrite(TX + slot*16, txdd);
         sendWrite(rp, {}, false);
         ++slot;
     }
-    CHECK(ring.peek() == EOF && reg(4) == 1 && reg(24) == 6);
+    CHECK(ring.peek() == EOF && reg(4) == 1 && reg(24) == 9);
     clear();
     std::cout << "PASS ARM64 PMD to RTL: 64, 512, 1500 bytes, RX and TX\n";
 }

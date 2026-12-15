@@ -101,4 +101,6 @@ class Metadata extends Bundle {
   val generation = UInt(32.W)
   def end: UInt = base +& length
   def covers(lo: UInt, hi: UInt): Bool = lo < hi && base <= lo && hi <= end
+  def coversBeats(addr: UInt, firstEnd: UInt, lastStart: UInt): Bool =
+    length.orR && addr < end && firstEnd > base && lastStart < end
 }

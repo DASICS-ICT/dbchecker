@@ -98,16 +98,43 @@ class Checker:
             self.generation[key] = candidates[key].generation
         return bytes(result)
 
-    def data(self, source, addr, size, write):
+    def data(self, source, addr, size, write, beat=1):
         tag, base = divmod(addr, LIMIT)
         kind = RX if write else TX
         entry = next((v for key, v in self.entries.items()
                       if key[0] == kind and tag == index(*key) and key not in self.closing), None)
-        if (entry and source == self.rings[kind].source and size > 0
-                and entry.base <= base and base + size <= entry.end):
-            return base
+        if entry and source == self.rings[kind].source and size > 0:
+            if write:
+                if entry.base <= base and base + size <= entry.end:
+                    return base
+            elif beat in (1, 2, 4, 8, 16) and size % beat == 0:
+                aligned = base & ~(beat - 1)
+                end = aligned + size
+                if (0 < size <= 512 and (base >> 12) == ((end - 1) >> 12)
+                        and base < entry.end and aligned + beat > entry.base
+                        and end - beat < entry.end):
+                    return base
         self.denied = min(0xffffffff, self.denied + 1)
         return None
+
+    def read_burst(self, source, addr, beats, beat, memory):
+        if beats <= 0 or len(memory) != beats * 16 or self.data(source, addr, beats * beat, False, beat) is None:
+            return None
+        base = addr & MASK
+        aligned = base & ~(beat - 1)
+        entry = self.entries[TX, (addr >> 48) - 513]
+        out = bytearray(beats * 16)
+        offset = aligned & 15
+        row_base = base & ~15
+        for k in range(beats):
+            lo = (base & 15) if k == 0 else (offset & 15)
+            hi = (offset & 15) + beat
+            line = row_base + (offset & ~15)
+            for i in range(lo, hi):
+                if entry.base <= line + i < entry.end:
+                    out[k * 16 + i] = memory[k * 16 + i]
+            offset += beat
+        return bytes(out)
 
     def complete(self, source, addr, data):
         q, keys = self.slots(source, addr, len(data))

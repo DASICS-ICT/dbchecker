@@ -22,6 +22,10 @@ class ReadPath(top: Offloading) {
   val buffer = Reg(Vec(33, Vec(16, UInt(8.W))))
   val response = RegInit(0.U(2.W))
   val stale = RegInit(false.B)
+  val firstEnd = Reg(UInt(49.W))
+  val lastStart = Reg(UInt(49.W))
+  val grantLo = Reg(UInt(48.W))
+  val grantHi = Reg(UInt(49.W))
   // Both slot ranges have settled before a write reaches its final beat.
   val closingNow = wr.closing && RegNext(wr.ring.intersects(ring))
   val retiring = (table.closing & ring.mask).orR || closingNow
@@ -74,11 +78,15 @@ class ReadPath(top: Offloading) {
       reject()
     }.elsewhen(!pendingDD) { state := lookup }
   }
-  when(state === lookup) { state := decide }
+  when(state === lookup) {
+    firstEnd := req.aligned +& req.bytes
+    lastStart := ring.end - req.bytes
+    state := decide
+  }
   when(state === decide) {
     when(ctrl.failed || top.writeError) {
       reject()
-    }.elsewhen(!validAtLookup || !hit || !access.covers(req.addr, ring.end)) {
+    }.elsewhen(!validAtLookup || !hit || !access.coversBeats(req.addr, firstEnd, lastStart)) {
       deny := true.B
       reject()
     }.elsewhen(pendingDD) {
@@ -86,6 +94,8 @@ class ReadPath(top: Offloading) {
     }.otherwise {
       // There can be no concurrent grant writer during this read. Live rows
       // are immutable, and a same-cycle close always wins over admission.
+      grantLo := access.base(47, 0)
+      grantHi := access.end(48, 0)
       txOutstanding := true.B
       state := issue
     }
@@ -106,6 +116,15 @@ class ReadPath(top: Offloading) {
   val last = cursor === req.a.len
   val malformed = r.id =/= req.a.id || r.last =/= last
   val lanes = req.lanes(offset, cursor === 0.U)
+  val lineRow = req.addr(47, 4) +& beatRow
+  val loRow = Cat(0.U(1.W), grantLo(47, 4))
+  val hiRow = grantHi(48, 4)
+  val grantMask = VecInit((0 until 16).map { i =>
+    val aboveLo = lineRow > loRow || (lineRow === loRow && i.U >= grantLo(3, 0))
+    val belowHi = lineRow < hiRow || (lineRow === hiRow && i.U < grantHi(3, 0))
+    aboveLo && belowHi
+  }).asUInt
+  val dataLanes = Mux(ring.hit, lanes, lanes & grantMask)
   table.begin := false.B
   table.first := ring.first
   table.count := ring.count
@@ -116,7 +135,7 @@ class ReadPath(top: Offloading) {
     _.overlaps(table.candidate.base, table.candidate.end)).reduce(_ || _))
   when(downstream.r.fire) {
     for (i <- 0 until 16) {
-      when(lanes(i) && !response.orR) { buffer(beatRow)(i) := r.data(8*i+7, 8*i) }
+      when(dataLanes(i) && !response.orR) { buffer(beatRow)(i) := r.data(8*i+7, 8*i) }
     }
     val err = Mux(response.orR, response, Mux(r.resp(1), r.resp, 2.U))
     when(malformed || response.orR || r.resp.orR) {
@@ -156,7 +175,7 @@ class ReadPath(top: Offloading) {
   upstream.r.bits.id := req.a.id
   upstream.r.bits.resp := response
   upstream.r.bits.last := last
-  upstream.r.bits.data := Mux(response.orR, 0.U, result & FillInterleaved(8, lanes))
+  upstream.r.bits.data := Mux(response.orR, 0.U, result & FillInterleaved(8, dataLanes))
   when(upstream.r.fire) {
     offset := offset + req.bytes
     when(last) {
