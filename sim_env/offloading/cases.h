@@ -19,9 +19,28 @@ void tests() {
     ar(TP); memoryAR(); memoryR({3,4,5,6}); r({3,4,5,6});
     sendWrite(TX, txdd);
     CHECK(reg(24) == 0);
+    // Normal reuse needs neither a port stop nor a control-plane write.
+    fetch(TX, desc(TBASE,64), desc(TP,64));
+    for (unsigned i = 0; i < 4; ++i) {
+        auto delta = i * 4096;
+        fetch(RX, desc(BASE + delta), desc(RP + delta));
+        sendWrite(RP + delta, {i,0,0,0});
+        sendWrite(RX, rxdd);
+        sendWrite(RP + delta, {}, false);
+        ar(TP); memoryAR(); memoryR({i,1,2,3}); r({i,1,2,3});
+    }
+    CHECK(reg(OFF_DENIED) == 4 && reg(OFF_STATE) == OFF_RUN);
+    // Port shutdown also clears unused descriptors that never receive DD.
+    fetch(RX, desc(BASE), desc(RP));
     CHECK(offloading_halt(&io) == 0);
+    sendWrite(RP, {}, false);
+    ar(TP); r({}, true, 2);
+    CHECK(reg(OFF_DENIED) == 4 && reg(OFF_STATE) == OFF_HALTED);
     CHECK(offloading_command(&io, 4, OFF_IDLE) == 0);
     CHECK(offloading_program(&io, DEVICE, &rx, nullptr) == 0);
+    sendWrite(RP, {}, false);
+    CHECK(reg(OFF_DENIED) == 1);
+    std::cout << "PASS per-slot DD reuse in RUN and port stop without DD\n";
     sendWrite(RX, rxdd, false); fault(3);
     CHECK(offloading_halt(&io) == 0);
     CHECK(offloading_command(&io, 4, OFF_IDLE) == 0);
@@ -75,6 +94,47 @@ void tests() {
     ar(TP); r({}, true, 2);
     CHECK(reg(24) == 10 && reg(4) == 1);
     std::cout << "PASS tagged DMA, source, direction, bounds and RLAST\n";
+
+    // The interval includes only strobed bytes. Exercise unaligned, sparse
+    // writes at both ends and reads that cross the 16-byte beat boundary.
+    config(); start();
+    fetch(RX, desc(BASE+3), desc(RP+3));
+    sendWrite(RP, {}, true, 4, 0x4008);
+    sendWrite(RP, {}, false, 4, 0x4004);
+    sendWrite(RP+2048, {}, true, 4, 0x5);
+    sendWrite(RP+2048, {}, false, 4, 0x9);
+    sendWrite(RP+5, {}, true, 3, 0xa0);
+    sendWrite(RP, {}, false, 4, 0);
+    CHECK(reg(24) == 3);
+    fetch(TX, desc(TBASE+7,12), desc(TP+7,12));
+    ar(TP+7,3,2); memoryAR();
+    Word ones{~0u,~0u,~0u,~0u};
+    memoryR(ones,false); memoryR(ones);
+    r(laneWord(ones,0x80),false); r(laneWord(ones,0xff00));
+    ar(TP+7,3,3); r({},false,2); r({},false,2); r({},true,2);
+    CHECK(reg(24) == 4 && reg(4) == 1);
+    std::cout << "PASS sparse WSTRB and unaligned burst bounds\n";
+
+    // Cycles from the accepted input to first output valid, excluding
+    // channel stalls. Hold one grant open to exercise overlap checking.
+    config(); start();
+    ar(RX); memoryAR(); memoryR(desc(BASE));
+    auto t0 = cycles;
+    WAIT(U(rvalid)); auto first = cycles - t0;
+    r(desc(RP));
+    ar(TX); memoryAR(); memoryR(desc(TBASE,64));
+    t0 = cycles;
+    WAIT(U(rvalid)); auto second = cycles - t0;
+    r(desc(TP,64));
+    ar(TP); t0 = cycles; expectAR = true;
+    WAIT(M(arvalid)); auto read = cycles - t0;
+    memoryAR(); memoryR({}); r({});
+    aw(RP); w({}); t0 = cycles; expectAW = expectW = true;
+    WAIT(M(awvalid) && M(wvalid)); auto write = cycles - t0;
+    forward({{}}); memoryB(); b();
+    std::cout << "LATENCY cycles after handshake: first grant=" << first
+              << " second grant=" << second << " TX read=" << read
+              << " RX write=" << write << std::endl;
 
     for (int n : {64,128,256,512}) {
         config(n, true, true, 1); start();
