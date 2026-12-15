@@ -206,12 +206,41 @@ void replay(const char *path) {
     std::cout << "PASS oracle replay: " << vectorNo << " transactions, " << a << " denials\n";
 }
 
+// Consume the exact bytes emitted by the ARM64 scalar datapath.
+void replayPMD(const char* path) {
+    std::ifstream ring(path, std::ios::binary);
+    CHECK(ring.good());
+    config(64); start();
+    unsigned slot = 0;
+    for (unsigned length : {64, 512, 1500}) {
+        Word rx, tx;
+        CHECK(ring.read(reinterpret_cast<char*>(rx.data()), 16));
+        CHECK(ring.read(reinterpret_cast<char*>(tx.data()), 16));
+        u64 rxBase = (u64(rx[1]) << 32) | rx[0], txBase = (u64(tx[1]) << 32) | tx[0];
+        CHECK(rxBase && txBase && rxBase <= MASK && txBase <= MASK);
+        u64 rp = (slot + 1)*TAG + rxBase, tp = (slot + 513)*TAG + txBase;
+        fetch(RX + slot*16, rx, desc(rp));
+        fetch(TX + slot*16, tx, desc(tp, length));
+        sendWrite(rp, {slot,1,2,3});
+        ar(tp + length-1, 0); memoryAR(); memoryR({}); r({});
+        ar(tp + length, 0); r({},true,2);
+        sendWrite(RX + slot*16, {0,0,3,length});
+        sendWrite(TX + slot*16, txdd);
+        sendWrite(rp, {}, false);
+        ++slot;
+    }
+    CHECK(ring.peek() == EOF && reg(4) == 1 && reg(24) == 6);
+    clear();
+    std::cout << "PASS ARM64 PMD to RTL: 64, 512, 1500 bytes, RX and TX\n";
+}
+
 void tests();
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
-    CHECK(argc == 2);
+    CHECK(argc == 2 || argc == 3);
     tests();
     replay(argv[1]);
+    if (argc == 3) replayPMD(argv[2]);
     dut.final();
     std::cout << "PASS offloading AXI, cycles=" << cycles << std::endl;
 }
