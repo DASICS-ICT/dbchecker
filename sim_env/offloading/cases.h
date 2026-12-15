@@ -1,0 +1,161 @@
+// Independent checks on the observable ordering of the AXI channels.
+void tests() {
+    config(512, false);
+    sendWrite(RP, {}, false);
+    CHECK(reg(24) == 0);
+    mmio(4, 1, 2);
+    mmio(0x104, 0, 2, 7);
+    mmio(0x101, 0, 2);
+    mmio(0, 3, 2);
+    reg(0, 2); reg(0x11c, 2);
+    start();
+    mmio(0x104, 0x500000, 2);
+    CHECK(reg(0x104) == RX);
+    sendWrite(RP, {}, false);
+    fetch(RX, desc(BASE), desc(RP));
+    for (int i = 0; i < 4; ++i) {
+        Word word{unsigned(i),2,3,4};
+        if (i == 0) aw(RP, 4, 4);
+        w(word, 65535, i == 3);
+    }
+    forward({{0,2,3,4},{1,2,3,4},{2,2,3,4},{3,2,3,4}});
+    tick(10); memoryB(); b();
+    sendWrite(RX, rxdd);
+    sendWrite(RP, {}, false);
+    CHECK(reg(24) == 2 && reg(4) == 1);
+    clear();
+    std::cout << "PASS RX smoke, register restrictions and drain\n";
+
+    config(); start();
+    fetch(RX, desc(BASE), desc(RP));
+    sendWrite(RP + 2047, {}, true, 0, 0x8000);
+    sendWrite(RP + 2047, {}, false, 0, 0x8000, 19);
+    sendWrite(RP + 2048, {}, false);
+    sendWrite(BASE, {}, false);
+    sendWrite(RP + TAG, {}, false);
+    sendWrite(1025 * TAG + BASE, {}, false);
+    ar(RP, 4, 4);
+    for (int i = 0; i < 4; ++i) r({}, i == 3, 2);
+    sendWrite(RX, rxdd);
+    fetch(TX, desc(TBASE,64), desc(TP,64));
+    ar(TP, 4, 4); memoryAR();
+    for (int i = 0; i < 4; ++i) memoryR({1,2,3,4}, i == 3);
+    for (int i = 0; i < 4; ++i) r({1,2,3,4}, i == 3);
+    ar(TP + 63, 0, 2); r({}, false, 2); r({}, true, 2);
+    ar(TP, 4, 1, 23); r({}, true, 2);
+    sendWrite(TP, {}, false);
+    sendWrite(TX, txdd);
+    ar(TP); r({}, true, 2);
+    CHECK(reg(24) == 10 && reg(4) == 1);
+    std::cout << "PASS tagged DMA, source, direction, bounds and RLAST\n";
+
+    for (int n : {64,128,256,512}) {
+        config(n, true, true, 1); start();
+        u64 rr = RX + (1ull << 32) + 16*(n-1);
+        u64 p = BASE + n*TAG;
+        fetch(rr, desc(BASE), desc(p));
+        sendWrite(p, {});
+        sendWrite(p+TAG, {}, false);
+        sendWrite(rr, rxdd);
+        clear();
+    }
+    config(); mmio(0x124, RX); mmio(0, 1); fault(1); clear();
+    config(); mmio(0x114, 2); mmio(0, 1); fault(1); clear();
+    config(); mmio(0x108, 0x10000); mmio(0, 1); fault(1); clear();
+    config(); start();
+    ar(RX+TAG); r({}, true, 2); fault(4); clear();
+    config(); start();
+    ar(RX, 4, 1, 17); r({}, true, 2); fault(4);
+    std::cout << "PASS ring depth, high IOVA, swapped groups and faults\n";
+
+    config(); start();
+    ar(RX, 3, 2); memoryAR();
+    memoryR(desc(BASE), false);
+    tick(3); CHECK(!U(rvalid));
+    sendWrite(RP, {}, false);
+    memoryR({0xffff,0xffff,0,0});
+    r(desc(RP), false); r({});
+    aw(RX,3,2); w({},0xff,false); w(rxdd,0xff00);
+    expectAW = expectW = true;
+    WAIT(M(awvalid) && M(wvalid)); CHECK(M(awaddr) == RX);
+    M(awready) = 1; tick(); M(awready) = 0; expectAW = false;
+    CHECK(!M(wlast) && M(wstrb) == 0xff);
+    M(wready) = 1; tick();
+    CHECK(M(wlast) && M(wstrb) == 0xff00 && M(wdata)[2] == 3);
+    tick(); M(wready) = 0; expectW = false;
+    ar(RX); tick(10);  // CLOSING must wait for B without holding BREADY low.
+    memoryB(); expectAR = true; b(); memoryAR();
+    memoryR(desc(BASE+4096)); r(desc(RP+4096));
+    sendWrite(RP, {}, false); sendWrite(RP+4096, {});
+    std::cout << "PASS split descriptors, W strobes, delayed B and reuse\n";
+
+    config(); start();
+    ar(RX, 4, 2); memoryAR();
+    memoryR(desc(BASE), false); memoryR(desc(BASE+1024));
+    r({},false,2); r({},true,2); fault(6);
+    CHECK(reg(12) == 1 && reg(16) == BASE + 1024);
+    config(); start();
+    ar(RX, 4, 32); memoryAR();
+    for (int i = 0; i < 32; ++i) memoryR(desc(BASE+2048*i),i==31);
+    for (int i = 0; i < 32; ++i) r(desc(RP+(TAG+2048)*i),i==31);
+    fetch(RX, desc(BASE), desc(RP));
+    sendWrite(RP, {});
+    aw(RX,4,32);
+    for (int i = 0; i < 32; ++i) w(rxdd,65535,i==31);
+    forward(std::vector<Word>(32,rxdd)); memoryB(); b();
+    sendWrite(RP, {}, false);
+    sendWrite(RP+31*(TAG+2048), {}, false);
+    CHECK(reg(24) == 2);
+    std::cout << "PASS all-or-nothing fetch and 32-slot completion\n";
+
+    config(); start();
+    fetch(TX, desc(TBASE,64), desc(TP,64));
+    ar(TP); memoryAR();
+    aw(TX); w(txdd); tick(8);
+    memoryR({1,2,3,4}); tick(8);
+    CHECK(!M(awvalid) && !M(wvalid));
+    r({1,2,3,4}); forward({txdd}); memoryB(); b();
+    ar(TP); r({}, true, 2);
+    fetch(TX, desc(TBASE,64), desc(TP,64));
+    aw(TX);
+    U(wstrb) = 65535; U(wlast) = 1; U(wvalid) = 1;
+    std::copy(txdd.begin(),txdd.end(),&U(wdata)[0]);
+    ar(TP); U(wvalid) = 0;
+    expectAW = expectW = true;
+    r({},true,2); forward({txdd}); memoryB(); b();
+    CHECK(reg(24) == 2);
+    fetch(RX, desc(BASE), desc(RP));
+    ar(RX); memoryAR(); sendWrite(RX, rxdd);
+    memoryR(desc(BASE)); r({}, true, 2); fault(3);
+    std::cout << "PASS TX read drain, simultaneous DD priority, stale reread\n";
+
+    config(); start();
+    fetch(RX, desc(BASE), desc(RP));
+    ar(RX); memoryAR(); memoryR(desc(BASE+4096)); r({},true,2); fault(3);
+    config(); start(); sendWrite(RX,rxdd,false); fault(3);
+    config(); start(); sendWrite(RX,rxdd,false,4,0xfffe); fault(4);
+    config(); start(); ar(TX); memoryAR(); memoryR(desc(TBASE,1515)); r({},true,2); fault(2);
+    config(); start(); ar(RX); memoryAR(); memoryR(desc(RP)); r({},true,2); fault(2);
+    config(); start(); ar(RX); memoryAR(); memoryR(desc(TX)); r({},true,2); fault(6);
+    config(); start(); fetch(RX,desc(BASE),desc(RP));
+    sendWrite(RX,{0,0,1,42},false); fault(2);
+    config(); start(); ar(RX); memoryAR(); memoryR({},true,3); r({},true,3); fault(5);
+    config(); start(); fetch(RX,desc(BASE),desc(RP));
+    aw(RX); w(rxdd); forward({rxdd}); memoryB(2); b(2); fault(5);
+    sendWrite(RP,{},false); fault(5); CHECK(reg(24) == 0); clear();
+    config(); start(); ar(RX,4,2); memoryAR(); memoryR({},true);
+    r({},false,2); r({},true,2); fault(5);
+    config(); start(); ar(RX,4,1,1,0); r({},true,2); fault(4);
+    config(); start(); aw(RX,4,2); w(rxdd); b(2); fault(4);
+    std::cout << "PASS fault codes, first error, malformed and downstream responses\n";
+
+    config(); start();
+    fetch(TX,desc(TBASE,64),desc(TP,64));
+    ar(TP); memoryAR(); mmio(0,2); CHECK(reg(4) == 2);
+    sendWrite(RP,{},false); CHECK(reg(24) == 0);
+    memoryR({}); tick(5); CHECK(reg(4) == 2);
+    r({}); tick(); CHECK(reg(4) == 3);
+    mmio(0,4); ar(TP); r({},true,2);
+    config(); start(); ar(RX); memoryAR(); reset(); CHECK(reg(4) == 0);
+    std::cout << "PASS stop with outstanding read, clear and reset\n";
+}

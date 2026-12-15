@@ -1,0 +1,212 @@
+// The bus oracle observes both sides of the unmodified MPSoC wrapper.
+#include "Vdbchecker_wrapper.h"
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#define U(x) dut.s_axi_io_rx_##x
+#define M(x) dut.m_axi_io_rx_##x
+#define C(x) dut.s_axil_ctrl_##x
+#define CHECK(x) do { if (!(x)) { std::cerr << "cycle " << cycles << " line " \
+    << __LINE__ << " failed: " << #x << " vector=" << vectorNo << std::endl; std::abort(); } } while (0)
+using u64 = uint64_t;
+using Word = std::array<uint32_t, 4>;
+constexpr u64 RX = 0x100000, TX = 0x110000, BASE = 0x200080, TBASE = 0x300080;
+constexpr u64 TAG = 1ull << 48, MASK = TAG - 1;
+constexpr u64 RP = TAG + BASE, TP = 513 * TAG + TBASE;
+const Word rxdd{0, 0, 3, 64}, txdd{0, 0, 0, 1};
+Vdbchecker_wrapper dut;
+u64 cycles = 0, vectorNo = 0;
+bool expectAR = false, expectAW = false, expectW = false;
+
+void eval() {
+    dut.clock = 0;
+    dut.eval();
+}
+void tick(int n = 1) {
+    while (n--) {
+        eval();
+        if (!dut.reset) {
+            CHECK(!dut.m_axi_dbte_arvalid && !dut.m_axi_dbte_awvalid && !dut.m_axi_dbte_wvalid);
+            CHECK(expectAR || !M(arvalid));
+            CHECK(expectAW || !M(awvalid));
+            CHECK(expectW || !M(wvalid));
+        }
+        dut.clock = 1;
+        dut.eval();
+        ++cycles;
+    }
+    eval();
+}
+#define WAIT(x) do { eval(); unsigned timeout = 50000; while (!(x)) { CHECK(--timeout); tick(); } } while (0)
+void reset() {
+    dut.reset = 1;
+    tick(3);
+    dut.reset = 0;
+    tick();
+}
+void mmio(unsigned off, uint32_t v, int resp = 0, int strb = 15) {
+    C(awaddr) = 0x81000000 + off;
+    C(wdata) = v;
+    C(wstrb) = strb;
+    C(wvalid) = 1;
+    WAIT(C(wready)); tick(); C(wvalid) = 0;
+    C(awvalid) = 1;
+    WAIT(C(awready)); tick(); C(awvalid) = 0;
+    WAIT(C(bvalid)); CHECK(C(bresp) == resp);
+    C(bready) = 1; tick(); C(bready) = 0;
+}
+unsigned reg(unsigned off, int resp = 0) {
+    C(araddr) = off;
+    C(arvalid) = 1;
+    WAIT(C(arready)); tick(); C(arvalid) = 0;
+    WAIT(C(rvalid)); CHECK(C(rresp) == resp);
+    unsigned value = C(rdata);
+    C(rready) = 1; tick(); C(rready) = 0;
+    return value;
+}
+void config(int n = 512, bool both = true, bool swap = false, unsigned high = 0) {
+    reset();
+    CHECK(reg(4) == 0);
+    for (int tx = 0; tx <= int(both); ++tx) {
+        uint32_t values[] = {42, uint32_t(tx ? TX : RX), high, unsigned(n * 16),
+                             unsigned(tx + 1), tx ? 0u : 2048u};
+        for (int i = 0; i < 6; ++i) {
+            unsigned offset = 0x100 + 32 * (tx ^ swap) + 4*i;
+            mmio(offset, values[i]);
+            CHECK(reg(offset) == values[i]);
+        }
+    }
+}
+void start() { mmio(0, 1); CHECK(reg(4) == 1); }
+void clear() {
+    mmio(0, 2);
+    CHECK(reg(4) == 3);
+    mmio(0, 4);
+    CHECK(reg(4) == 0 && reg(8) == 0 && reg(24) == 0 && reg(0x104) == 0);
+}
+void fault(int code) { CHECK(reg(4) == 4 && reg(8) == unsigned(code)); }
+
+Word desc(u64 p, unsigned len = 0) {
+    return {uint32_t(p), uint32_t(p >> 32), len ? 0x2b300000 | len : 0, len << 14};
+}
+Word laneWord(Word w, unsigned mask) {
+    for (int i = 0; i < 16; ++i)
+        if (!(mask & (1 << i))) w[i/4] &= ~(0xffu << (8 * (i%4)));
+    return w;
+}
+void ar(u64 a, int size = 4, int beats = 1, int id = 7, int burst = 1) {
+    U(arid) = id; U(araddr) = a; U(arsize) = size; U(arlen) = beats-1; U(arburst) = burst;
+    U(arvalid) = 1; WAIT(U(arready)); tick(); U(arvalid) = 0;
+}
+void memoryAR() {
+    expectAR = true;
+    WAIT(M(arvalid));
+    CHECK(M(araddr) == (U(araddr) & MASK) && M(arid) == U(arid));
+    CHECK(M(arsize) == U(arsize) && M(arlen) == U(arlen) && M(arburst) == 1);
+    tick(2); CHECK(M(arvalid) && M(araddr) == (U(araddr) & MASK));
+    M(arready) = 1; tick(); M(arready) = 0;
+    expectAR = false;
+}
+void memoryR(Word data, bool last = true, int resp = 0) {
+    std::copy(data.begin(), data.end(), &M(rdata)[0]);
+    M(rid) = U(arid); M(rlast) = last; M(rresp) = resp;
+    M(rvalid) = 1; WAIT(M(rready)); tick(); M(rvalid) = 0;
+}
+void r(Word data, bool last = true, int resp = 0) {
+    WAIT(U(rvalid)); tick(2);
+    CHECK(U(rvalid) && U(rid) == U(arid) && U(rlast) == last && U(rresp) == resp);
+    CHECK(std::equal(data.begin(), data.end(), &U(rdata)[0]));
+    U(rready) = 1; tick(); U(rready) = 0;
+}
+void aw(u64 a, int size = 4, int beats = 1, int id = 3) {
+    U(awid) = id; U(awaddr) = a; U(awsize) = size; U(awlen) = beats-1; U(awburst) = 1;
+    U(awvalid) = 1; WAIT(U(awready)); tick(); U(awvalid) = 0;
+}
+void w(Word data, int mask = 65535, bool last = true) {
+    U(wstrb) = mask; U(wlast) = last;
+    std::copy(data.begin(), data.end(), &U(wdata)[0]);
+    U(wvalid) = 1; WAIT(U(wready)); tick(); U(wvalid) = 0;
+}
+void forward(const std::vector<Word>& data, int mask = 65535) {
+    expectAW = expectW = true;
+    // Stress a downstream slave that takes every W beat before accepting AW.
+    for (unsigned i = 0; i < data.size(); ++i) {
+        WAIT(M(wvalid)); tick();
+        CHECK(M(wvalid) && M(wlast) == (i+1 == data.size()) && M(wstrb) == mask);
+        CHECK(std::equal(data[i].begin(), data[i].end(), &M(wdata)[0]));
+        M(wready) = 1; tick(); M(wready) = 0;
+    }
+    expectW = false;
+    WAIT(M(awvalid));
+    CHECK(M(awaddr) == (U(awaddr) & MASK) && M(awid) == U(awid));
+    CHECK(M(awsize) == U(awsize) && M(awlen) == U(awlen) && M(awburst) == 1);
+    M(awready) = 1; tick(); M(awready) = 0;
+    expectAW = false;
+}
+void memoryB(int resp = 0) {
+    M(bid) = U(awid); M(bresp) = resp; M(bvalid) = 1;
+    WAIT(M(bready)); tick(); M(bvalid) = 0;
+}
+void b(int resp = 0) {
+    WAIT(U(bvalid)); tick(2);
+    CHECK(U(bvalid) && U(bid) == U(awid) && U(bresp) == resp);
+    U(bready) = 1; tick(); U(bready) = 0;
+}
+void sendWrite(u64 a, Word data, bool allowed = true, int size = 4, int mask = 65535, int id = 3) {
+    if (cycles % 2) { w(data, mask); tick(); aw(a, size, 1, id); }
+    else { aw(a, size, 1, id); tick(); w(data, mask); }
+    if (allowed) { forward({data}, mask); memoryB(); }
+    b(allowed ? 0 : 2);
+}
+void fetch(u64 a, Word raw, Word tagged) {
+    ar(a); memoryAR(); memoryR(raw); r(tagged);
+}
+void replay(const char *path) {
+    config(); start();
+    std::ifstream f(path);
+    CHECK(f.good());
+    char op;
+    u64 a, base, pointer;
+    unsigned length, ok;
+    Word payload{0x12345678, 0x87654321, 0x01234567, 0xabcdef01};
+    while (f >> op >> a) {
+        if (op == 'N') { CHECK(reg(24) == a && reg(4) == 1); break; }
+        ++vectorNo;
+        if (op == 'F') {
+            CHECK(f >> base >> length >> pointer);
+            unsigned n = a < TX ? 0 : length;
+            fetch(a, desc(base, n), desc(pointer, n));
+        } else if (op == 'D') {
+            sendWrite(a, a < TX ? rxdd : txdd);
+        } else {
+            CHECK(f >> ok);
+            int lane = 1 << (a % 16);
+            if (op == 'W') sendWrite(a, payload, ok, 0, lane);
+            else {
+                CHECK(op == 'R');
+                ar(a, 0);
+                if (ok) { memoryAR(); memoryR(payload); }
+                r(ok ? laneWord(payload, lane) : Word{}, true, ok ? 0 : 2);
+            }
+        }
+    }
+    CHECK(op == 'N' && vectorNo == 12288);
+    std::cout << "PASS oracle replay: " << vectorNo << " transactions, " << a << " denials\n";
+}
+
+void tests();
+int main(int argc, char** argv) {
+    Verilated::commandArgs(argc, argv);
+    CHECK(argc == 2);
+    tests();
+    replay(argv[1]);
+    dut.final();
+    std::cout << "PASS offloading AXI, cycles=" << cycles << std::endl;
+}
+#include "cases.h"

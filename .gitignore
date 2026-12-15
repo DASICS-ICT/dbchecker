@@ -39,3 +39,4 @@ sim_env/.Xil
 !sim_env/refill_copy_tb.sv
 
 !sim_env/offloading/*.py
+!sim_env/offloading/ooc.tcl
