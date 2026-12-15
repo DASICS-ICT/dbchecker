@@ -1,0 +1,174 @@
+"""Independent transaction-level oracle for offloading, with deterministic RTL vectors."""
+from dataclasses import dataclass
+from random import Random
+from struct import pack, unpack
+import sys
+
+LIMIT = 1 << 48
+RX, TX = 1, 2
+MASK = LIMIT - 1
+
+
+class Fault(Exception):
+    """First-error code, as exposed through ERROR."""
+
+
+@dataclass(frozen=True)
+class Ring:
+    source: int
+    base: int
+    size: int  # bytes
+    kind: int
+    capacity: int
+
+    @property
+    def end(self):
+        return self.base + self.size
+
+
+@dataclass(frozen=True)
+class Grant:
+    base: int
+    length: int
+    generation: int
+
+    @property
+    def end(self):
+        return self.base + self.length
+
+
+def index(kind, slot):
+    return (kind - 1) * 512 + slot + 1
+
+
+class Checker:
+    def __init__(self, *rings):
+        enabled = [q for q in rings if q.kind]
+        self.rings = {q.kind: q for q in enabled}
+        if (len(self.rings) != len(enabled) or len({q.source for q in enabled}) != 1
+                or any(q.kind not in (RX, TX) or q.base < 0 or q.base % 128 or q.end > LIMIT
+                       or q.size not in (1024, 2048, 4096, 8192)
+                       or q.capacity != (2048 if q.kind == RX else 0) for q in enabled)
+                or any(q != t and q.base < t.end and t.base < q.end
+                       for q in enabled for t in enabled)):
+            raise Fault(1)
+        self.entries = {}
+        self.generation = {}
+        self.closing = set()
+        self.denied = 0
+
+    def slots(self, source, addr, size):
+        for q in self.rings.values():
+            if (source == q.source and q.base <= addr and addr + size <= q.end
+                    and addr % 16 == size % 16 == 0 and 0 < size <= 512):
+                return q, [(q.kind, s) for s in range((addr - q.base) // 16,
+                                                       (addr + size - q.base) // 16)]
+        raise Fault(4)
+
+    def fetch(self, source, addr, data):
+        q, keys = self.slots(source, addr, len(data))
+        candidates = self.entries.copy()
+        result = bytearray(data)
+        for i, key in enumerate(keys):
+            if key in self.closing:
+                raise BlockingIOError
+            pos = 16 * i
+            base, cmd, aux = unpack('<QII', data[pos:pos + 16])
+            size = q.capacity if q.kind == RX else cmd & 65535
+            if (base + size > LIMIT or (q.kind == RX and (cmd or aux))
+                    or (q.kind == TX and (not 0 < size <= 1514
+                        or cmd >> 16 != 0x2b30 or aux != size << 14))):
+                raise Fault(2)
+            if key in candidates:
+                old = candidates[key]
+                if (old.base, old.length) != (base, size):
+                    raise Fault(3)
+            else:
+                if any(r.base < base + size and base < r.end for r in self.rings.values()):
+                    raise Fault(6)
+                for other, entry in candidates.items():
+                    if entry.base < base + size and base < entry.end:
+                        if other in self.closing:
+                            raise BlockingIOError
+                        raise Fault(6)
+                candidates[key] = Grant(base, size, self.generation.get(key, 0) + 1)
+            result[pos+6:pos+8] = pack('<H', index(*key))
+        self.entries = candidates
+        for key in keys:
+            self.generation[key] = candidates[key].generation
+        return bytes(result)
+
+    def data(self, source, addr, size, write):
+        tag, base = divmod(addr, LIMIT)
+        kind = RX if write else TX
+        entry = next((v for key, v in self.entries.items()
+                      if key[0] == kind and tag == index(*key) and key not in self.closing), None)
+        if (entry and source == self.rings[kind].source and size > 0
+                and entry.base <= base and base + size <= entry.end):
+            return base
+        self.denied = min(0xffffffff, self.denied + 1)
+        return None
+
+    def complete(self, source, addr, data):
+        q, keys = self.slots(source, addr, len(data))
+        malformed = False
+        for i, k in enumerate(keys):
+            _, status, tail = unpack('<QII', data[i*16:i*16+16])
+            if (k not in self.entries or k in self.closing
+                    or not ((status if q.kind == RX else tail) & 1)):
+                raise Fault(3)
+            if q.kind == RX and (not status & 2 or tail & 65535 > q.capacity):
+                malformed = True
+        self.closing.update(keys)
+        if malformed:
+            raise Fault(2)
+        return keys
+
+    def response(self, keys, ok=True):
+        if not ok:
+            raise Fault(5)
+        for key in keys:
+            self.closing.remove(key)
+            del self.entries[key]
+
+
+def descriptor(kind, base, length):
+    return pack('<QII', base, 0, 0) if kind == RX else pack('<QII', base, 0x2b300000 | length, length << 14)
+
+
+def done(kind):
+    return pack('<QII', 0, 3, 64) if kind == RX else pack('<QII', 0, 0, 1)
+
+
+def rings(n=512):
+    return Ring(0x2a, 0x100000, n * 16, RX, 2048), Ring(0x2a, 0x110000, n * 16, TX, 0)
+
+
+def vectors(stream):
+    """Each line describes one observed bus transaction and its expected result."""
+    rng = Random(82599)
+    m = Checker(*rings())
+    for turn in range(2):
+        for slot in rng.sample(range(512), 512):
+            for q in rings():
+                address = q.base + 16 * slot
+                base = 0x200080 + q.kind * 0x800000 + 4096 * slot + turn * 0x2000000
+                length = q.capacity or rng.randint(64, 1514)
+                data = descriptor(q.kind, base, length)
+                encoded = m.fetch(q.source, address, data)
+                pointer = int.from_bytes(encoded[:8], 'little')
+                print('F', address, base, length, pointer, file=stream)
+                write = q.kind == RX
+                for a, w in [(pointer + rng.randrange(length), write),
+                             (pointer + length, write), (pointer, not write)]:
+                    expected = m.data(q.source, a, 1, w)
+                    print('W' if w else 'R', a, int(expected is not None), file=stream)
+                m.response(m.complete(q.source, address, done(q.kind)))
+                print('D', address, file=stream)
+                assert m.data(q.source, pointer, 1, write) is None
+                print('W' if write else 'R', pointer, 0, file=stream)
+    print('N', m.denied, file=stream)
+
+
+if __name__ == '__main__':
+    vectors(sys.stdout)

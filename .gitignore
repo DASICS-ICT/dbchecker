@@ -37,3 +37,5 @@ sim_env/.Xil
 !sim_env/ring_reservation_tb.sv
 
 !sim_env/refill_copy_tb.sv
+
+!sim_env/offloading/*.py
