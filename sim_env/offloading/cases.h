@@ -135,7 +135,7 @@ void tests() {
     std::cout << "PASS sparse WSTRB and beat-expanded TX read masking\n";
 
     // Cycles from the accepted input to first output valid, excluding
-    // channel stalls. Hold one grant open to exercise overlap checking.
+    // channel stalls. Occupancy must not add grant latency.
     config(); start();
     ar(RX); memoryAR(); memoryR(desc(BASE));
     auto t0 = cycles;
@@ -144,6 +144,7 @@ void tests() {
     ar(TX); memoryAR(); memoryR(desc(TBASE,64));
     t0 = cycles;
     WAIT(U(rvalid)); auto second = cycles - t0;
+    CHECK(first == second && first == 5);
     r(desc(TP,64));
     ar(TP); t0 = cycles; expectAR = true;
     WAIT(M(arvalid)); auto read = cycles - t0;
@@ -197,9 +198,39 @@ void tests() {
 
     config(); start();
     ar(RX, 4, 2); memoryAR();
-    memoryR(desc(BASE), false); memoryR(desc(BASE+1024));
+    memoryR(desc(BASE), false); memoryR(desc(TX));
     r({},false,2); r({},true,2); fault(6);
-    CHECK(reg(12) == 1 && reg(16) == BASE + 1024);
+    CHECK(reg(12) == 1 && reg(16) == TX);
+
+    // A pending write response guards its slot, not every alias of its bytes.
+    config(); start();
+    ar(TX,4,2); memoryAR();
+    memoryR(desc(TBASE,64),false); memoryR(desc(TBASE,64));
+    r(desc(TP,64),false); r(desc(TP+TAG,64));
+    ar(TP); memoryAR(); memoryR({}); r({});
+    aw(TX); w(txdd); forward({txdd});
+    fetch(TX+32,desc(TBASE,128),desc(TP+2*TAG,128));
+    ar(TP); r({},true,2);
+    memoryB(); b();
+    ar(TP); r({},true,2);
+    ar(TP+TAG); memoryAR(); memoryR({}); r({});
+    ar(TP+TAG+64); r({},true,2);
+    ar(TP+2*TAG+64); memoryAR(); memoryR({}); r({});
+    CHECK(reg(24) == 3 && reg(4) == 1);
+    std::cout << "PASS shared TX mappings, separate bounds and independent retirement\n";
+
+    for (unsigned n : {2u,8u,32u}) {
+        config(); start();
+        ar(RX,4,n); memoryAR();
+        for (unsigned j = 0; j < n; ++j)
+            memoryR(desc(BASE+1024*j),j+1 == n);
+        t0 = cycles;
+        WAIT(U(rvalid));
+        CHECK(cycles - t0 == 4*n + 1);
+        std::cout << "LATENCY batch=" << n << " cycles=" << cycles-t0 << std::endl;
+        for (unsigned j = 0; j < n; ++j)
+            r(desc(RP+(TAG+1024)*j),j+1 == n);
+    }
     config(); start();
     ar(RX, 4, 32); memoryAR();
     for (int i = 0; i < 32; ++i) memoryR(desc(BASE+2048*i),i==31);
@@ -213,6 +244,20 @@ void tests() {
     sendWrite(RP+31*(TAG+2048), {}, false);
     CHECK(reg(24) == 2);
     std::cout << "PASS all-or-nothing fetch and 32-slot completion\n";
+
+    auto lastSlotLatency = [&]() {
+        ar(TX+511*16); memoryAR(); memoryR(desc(0x400000+511*2048,64));
+        auto begin = cycles;
+        WAIT(U(rvalid));
+        auto delay = cycles - begin;
+        r(desc(1024*TAG+0x400000+511*2048,64));
+        return delay;
+    };
+    config(); start();
+    CHECK(lastSlotLatency() == first);
+    sendWrite(TX+511*16,txdd);
+    fetch(RX,desc(BASE),desc(RP));
+    CHECK(lastSlotLatency() == first);
 
     // Fill every physical row independently of the driver's one-empty-slot policy.
     config(); start();
@@ -237,9 +282,17 @@ void tests() {
     }
     CHECK(reg(24) == 0);
     sendWrite(TX+511*16,txdd);
-    ar(TX+511*16); memoryAR(); memoryR(desc(0x400000+511*2048,64));
-    r({},true,2); fault(6);
-    std::cout << "PASS 1024 active slots, all row addresses, cross-bank conflict\n";
+    auto full = lastSlotLatency();
+    CHECK(full == first);
+    u64 shared = 0x400000+511*2048;
+    ar(1024*TAG+shared); memoryAR(); memoryR({}); r({});
+    sendWrite(1024*TAG+shared,{},false);
+    ar(512*TAG+shared); r({},true,2);
+    sendWrite(TX+511*16,txdd);
+    sendWrite(512*TAG+shared,{});
+    CHECK(reg(24) == 2 && reg(4) == 1);
+    std::cout << "PASS 1024 active slots, cross-bank sharing, grant cycles at 0/1/1023 other slots="
+              << full << std::endl;
 
     config(); start();
     fetch(TX, desc(TBASE,64), desc(TP,64));

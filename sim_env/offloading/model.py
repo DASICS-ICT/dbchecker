@@ -67,7 +67,7 @@ class Checker:
 
     def fetch(self, source, addr, data):
         q, keys = self.slots(source, addr, len(data))
-        candidates = self.entries.copy()
+        candidates = {}
         result = bytearray(data)
         for i, key in enumerate(keys):
             if key in self.closing:
@@ -79,23 +79,18 @@ class Checker:
                     or (q.kind == TX and (not 0 < size <= 1514
                         or cmd >> 16 != 0x2b30 or aux != size << 14))):
                 raise Fault(2)
-            if key in candidates:
-                old = candidates[key]
+            if key in self.entries:
+                old = self.entries[key]
                 if (old.base, old.length) != (base, size):
                     raise Fault(3)
             else:
                 if any(r.base < base + size and base < r.end for r in self.rings.values()):
                     raise Fault(6)
-                for other, entry in candidates.items():
-                    if entry.base < base + size and base < entry.end:
-                        if other in self.closing:
-                            raise BlockingIOError
-                        raise Fault(6)
                 candidates[key] = Grant(base, size, self.generation.get(key, 0) + 1)
             result[pos+6:pos+8] = pack('<H', index(*key))
-        self.entries = candidates
-        for key in keys:
-            self.generation[key] = candidates[key].generation
+        self.entries.update(candidates)
+        for key, grant in candidates.items():
+            self.generation[key] = grant.generation
         return bytes(result)
 
     def data(self, source, addr, size, write, beat=1):

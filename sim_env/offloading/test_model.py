@@ -28,7 +28,7 @@ class TestModel(unittest.TestCase):
     def test_conflicts(self):
         m = Checker(*rings())
         desc = descriptor(RX, 0x200080, 0)
-        for data, error in [(desc * 2, 6), (descriptor(RX, LIMIT-1, 0), 2),
+        for data, error in [(desc + descriptor(RX, 0x100000, 0), 6), (descriptor(RX, LIMIT-1, 0), 2),
                             (descriptor(RX, 0x110000, 0), 6)]:
             with self.assertRaisesRegex(Fault, str(error)):
                 m.fetch(42, 0x100000, data)
@@ -39,6 +39,24 @@ class TestModel(unittest.TestCase):
         m.response(m.complete(42, 0x100000, done(RX)))
         m.fetch(42, 0x100000, desc)
         self.assertEqual(m.generation[RX, 0], 2)
+
+    def test_shared_mappings(self):
+        m = Checker(*rings())
+        base = 0x200080
+        a, b = 513 * LIMIT + base, 514 * LIMIT + base
+        tx = descriptor(TX, base, 64)
+        m.fetch(42, 0x110000, tx + descriptor(TX, base, 128))
+        m.fetch(42, 0x100000, descriptor(RX, base, 0))
+        self.assertEqual(m.data(42, a, 64, False), base)
+        self.assertIsNone(m.data(42, a + 64, 1, False))
+        self.assertEqual(m.data(42, b + 64, 1, False), base + 64)
+        keys = m.complete(42, 0x110000, done(TX))
+        self.assertIsNone(m.data(42, a, 1, False))
+        m.fetch(42, 0x110020, tx)
+        m.response(keys)
+        self.assertEqual(m.data(42, b, 64, False), base)
+        self.assertEqual(m.data(42, LIMIT + base, 64, True), base)
+        self.assertIsNone(m.data(42, b, 64, True))
 
     def test_bounds(self):
         with self.assertRaisesRegex(Fault, '1'):

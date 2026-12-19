@@ -32,7 +32,7 @@ class GrantTable extends Module {
   // A cleared row's BRAM payload is inaccessible. The first use starts at generation 1.
   val seen = RegInit(0.U(1024.W))
   val staged = RegInit(0.U(1024.W))
-  val idle :: fetch :: decode :: compare :: reread :: scan :: write :: publish :: Nil = Enum(8)
+  val idle :: fetch :: decode :: compare :: reread :: write :: publish :: Nil = Enum(7)
   val state = RegInit(idle)
   val pos = RegInit(0.U(5.W))
   // A checked burst cannot cross a ring boundary. The bank stays
@@ -42,28 +42,15 @@ class GrantTable extends Module {
   val row = Cat(bank, slot)
   val entry = Reg(new Metadata)
   val validWord = RegNext(Descriptor.valid(word, bank))
-  val scanAddr = RegInit(0.U(9.W))
-  val serviceAddr = Mux(state === scan, scanAddr, slot)
   val service = Wire(Vec(2, new Metadata))
-  val scanValid = ShiftRegister(state === scan, 2, false.B, true.B)
-  val prev = RegNext(RegNext(scanAddr))
-  // Register both bank comparisons before the fault and publication logic.
-  // The last indication must have exactly the same latency as a conflict.
-  val scanLast = RegNext(scanValid && prev.andR, false.B)
-  val conflict = Wire(Vec(2, Bool()))
-  val pending = Wire(Vec(2, Bool()))
   val newRow = UIntToOH(row, 1024)
 
   for (b <- 0 until 2) {
     val mem = SyncReadMem(512, UInt(112.W))
     val store = state === write && bank === b.U
-    service(b) := RegNext(mem.readWrite(serviceAddr, entry.asUInt,
-      state === fetch || state === scan || store, store)).asTypeOf(new Metadata)
+    service(b) := RegNext(mem.readWrite(slot, entry.asUInt,
+      (state === fetch || store) && bank === b.U, store)).asTypeOf(new Metadata)
     data(b) := RegNext(mem.read(lookup(b).bits, lookup(b).valid)).asTypeOf(new Metadata)
-    val scanned = Cat(b.U(1.W), prev)
-    val overlap = entry.base < service(b).end && service(b).base < entry.end
-    conflict(b) := RegNext(scanValid && (live | staged)(scanned) && overlap, false.B)
-    pending(b) := RegNext(scanValid && draining(scanned) && overlap, false.B)
     when(store && lookup(b).valid && lookup(b).bits === slot) {
       assert(!live(row)) // A concurrent lookup cannot consume an unpublished row.
     }
@@ -109,25 +96,15 @@ class GrantTable extends Module {
       }.elsewhen(ringConflict) {
         error := 6.U
       }.otherwise {
+        // Different slots may map the same bytes. ReadPath interlocks
+        // this slot with DD and retirement before the descriptor fetch.
         entry.generation := Mux(previouslySeen, old.generation + 1.U, 1.U)
-        scanAddr := 0.U
-        state := Mux((live | staged | draining).orR, scan, write)
+        state := write
       }
     }
     is(reread) {
       when(!same) { error := 3.U }
       advance()
-    }
-    is(scan) {
-      // A closing conflict must be rechecked after the independent B channel retires.
-      scanAddr := scanAddr + 1.U
-      when(conflict.asUInt.orR) {
-        error := 6.U
-      }.elsewhen(pending.asUInt.orR) {
-        state := fetch
-      }.elsewhen(scanLast) {
-        state := write
-      }
     }
     is(write) {
       staged := staged | newRow
