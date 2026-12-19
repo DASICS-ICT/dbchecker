@@ -269,7 +269,8 @@ void tests() {
     };
     config(); start();
     CHECK(lastSlotLatency() == first);
-    sendWrite(TX+511*16,txdd);
+    sendWrite(TX+511*16,txdd,false); fault(3); // active end, inactive prefix
+    config(); start();
     fetch(RX,desc(BASE),desc(RP));
     CHECK(lastSlotLatency() == first);
 
@@ -296,6 +297,9 @@ void tests() {
     }
     CHECK(reg(24) == 0);
     sendWrite(TX+511*16,txdd);
+    // The previous DD released all 512 TX rows. Restore 511 of them.
+    for (unsigned slot=0; slot<511; ++slot)
+        fetch(TX+16*slot, desc(TBASE,64), desc(TP+slot*TAG,64));
     auto full = lastSlotLatency();
     CHECK(full == first);
     u64 shared = 0x400000+511*2048;
@@ -316,17 +320,61 @@ void tests() {
     CHECK(!M(awvalid) && !M(wvalid));
     r({1,2,3,4}); forward({txdd}); memoryB(); b();
     ar(TP); r({}, true, 2);
-    fetch(TX, desc(TBASE,64), desc(TP,64));
-    aw(TX);
+    fetch(TX+16, desc(TBASE,64), desc(TP+TAG,64));
+    fetch(TX+32, desc(TBASE,64), desc(TP+2*TAG,64));
+    aw(TX+32);
     U(wstrb) = 65535; U(wlast) = 1; U(wvalid) = 1;
     std::copy(txdd.begin(),txdd.end(),&U(wdata)[0]);
-    ar(TP); U(wvalid) = 0;
+    ar(TP+TAG); U(wvalid) = 0;
     expectAW = expectW = true;
     r({},true,2); forward({txdd}); memoryB(); b();
     CHECK(reg(24) == 2);
     fetch(RX, desc(BASE), desc(RP));
     ar(RX); r({}, true, 2); fault(3);
     std::cout << "PASS TX read drain, simultaneous DD priority, active-slot refetch\n";
+
+    // No fixed RS interval. Issue DD only at the actual end, including
+    // a span crossing the physical end of a non-512-slot TX ring.
+    for (unsigned depth : {64u,128u,256u,512u}) {
+        config(depth, true, true); start();
+        unsigned head=0;
+        for (unsigned span : {1u,7u,32u,depth-42,5u,13u}) {
+            for (unsigned j=0; j<span; ++j) {
+                unsigned slot=(head+j)%depth;
+                auto raw=desc(TBASE,64), tagged=desc(TP+slot*TAG,64);
+                if (j+1!=span) { raw[2] &= ~0x08000000u; tagged[2] &= ~0x08000000u; }
+                fetch(TX+slot*16,raw,tagged);
+            }
+            unsigned end=(head+span-1)%depth;
+            ar(TP+head*TAG); memoryAR();
+            aw(TX+16*end); w(txdd); tick(16);
+            memoryR({}); tick(8); r({});
+            forward({txdd});
+            ar(TP+head*TAG); r({},true,2);
+            memoryB(); b();
+            for (unsigned j=0; j<span; ++j) {
+                ar(TP+((head+j)%depth)*TAG); r({},true,2);
+            }
+            head=(end+1)%depth;
+        }
+        CHECK(reg(4)==1 && reg(24)==depth+22);
+    }
+    config(64); start();
+    for (unsigned j=0; j<4; ++j) fetch(TX+16*j,desc(TBASE,64),desc(TP+j*TAG,64));
+    aw(TX+32,4,2); w(txdd,65535,false); w(txdd);
+    forward({txdd,txdd}); memoryB(); b();
+    for (unsigned j=0; j<4; ++j) { ar(TP+j*TAG); r({},true,2); }
+    sendWrite(TX+48,txdd,false); fault(3);
+    config(); start(); fetch(TX,desc(TBASE,64),desc(TP,64));
+    fetch(TX+32,desc(TBASE,64),desc(TP+2*TAG,64));
+    sendWrite(TX+32,txdd,false); fault(3);
+    config(); start(); fetch(TX,desc(TBASE,64),desc(TP,64));
+    fetch(TX+16,desc(TBASE,64),desc(TP+TAG,64));
+    aw(TX+16); w(txdd); forward({txdd}); memoryB(2); b(2); fault(5);
+    ar(TP); r({},true,2); ar(TP+TAG); r({},true,2); clear();
+    config(); start(); ar(TX); memoryAR();
+    memoryR({TBASE,0,0x22300040,0x100000}); r({},true,2); fault(2);
+    std::cout << "PASS dynamic TX DD, variable RS, four ring wraps, hole and B failure\n";
 
     // No RLAST yet. The first mapping already works, and an error on
     // the second descriptor poisons the remainder without undoing it.
@@ -343,14 +391,15 @@ void tests() {
     config(); start();
     fetch(TX,desc(TBASE,64),desc(TP,64));
     fetch(TX+16,desc(TBASE,64),desc(TP+TAG,64));
-    for (unsigned i=0; i<8; ++i) { ar(TP+16*(i%4)); memoryAR(); }
-    sendWrite(TX+16,txdd); // Another mapping of the very same buffer.
-    aw(TX); w(txdd); tick(16);
+    fetch(TX+32,desc(TBASE,64),desc(TP+2*TAG,64));
+    for (unsigned i=0; i<8; ++i) { ar(TP+TAG+16*(i%4)); memoryAR(); }
+    sendWrite(TX,txdd); // Another mapping of the very same buffer.
+    aw(TX+32); w(txdd); tick(16);
     for (unsigned i=0; i<8; ++i) {
         memoryR({i,1,2,3}); tick(4); r({i,1,2,3});
     }
     forward({txdd}); memoryB(); b();
-    ar(TP); r({},true,2);
+    ar(TP+TAG); r({},true,2);
     fetch(RX,desc(BASE),desc(RP));
     for (unsigned i=0; i<8; ++i) {
         Word v{i,4,5,6};

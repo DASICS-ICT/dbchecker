@@ -56,6 +56,7 @@ class Checker:
         self.entries = {}
         self.closing = set()
         self.denied = 0
+        self.tx_head = 0
 
     def slots(self, source, addr, size):
         for q in self.rings.values():
@@ -78,7 +79,7 @@ class Checker:
             size = q.capacity if q.kind == RX else cmd & 65535
             if (base + size > LIMIT or (q.kind == RX and (cmd or aux))
                     or (q.kind == TX and (not 0 < size <= 1514
-                        or cmd >> 16 != 0x2b30 or aux != size << 14))):
+                        or cmd >> 16 not in (0x2330, 0x2b30) or aux != size << 14))):
                 raise Fault(2)
             if any(r.base < base + size and base < r.end for r in self.rings.values()):
                 raise Fault(6)
@@ -134,6 +135,15 @@ class Checker:
                 raise Fault(3)
             if q.kind == RX and (not status & 2 or tail & 65535 > q.capacity):
                 malformed = True
+        if q.kind == TX:
+            if any(kind == TX for kind, _ in self.closing):
+                raise BlockingIOError
+            count = q.size // 16
+            span = (keys[-1][1] - self.tx_head) % count + 1
+            covered = [(TX, (self.tx_head + i) % count) for i in range(span)]
+            if not set(keys) <= set(covered) or any(k not in self.entries for k in covered):
+                raise Fault(3)
+            keys = covered
         self.closing.update(keys)
         if malformed:
             raise Fault(2)
@@ -142,13 +152,15 @@ class Checker:
     def response(self, keys, ok=True):
         if not ok:
             raise Fault(5)
+        if keys[0][0] == TX:
+            self.tx_head = (keys[-1][1] + 1) % (self.rings[TX].size // 16)
         for key in keys:
             self.closing.remove(key)
             del self.entries[key]
 
 
-def descriptor(kind, base, length):
-    return pack('<QII', base, 0, 0) if kind == RX else pack('<QII', base, 0x2b300000 | length, length << 14)
+def descriptor(kind, base, length, rs=True):
+    return pack('<QII', base, 0, 0) if kind == RX else pack('<QII', base, (0x2b300000 if rs else 0x23300000) | length, length << 14)
 
 
 def done(kind):
@@ -164,8 +176,9 @@ def vectors(stream):
     rng = Random(82599)
     m = Checker(*rings())
     for turn in range(2):
-        for slot in rng.sample(range(512), 512):
+        for tx_slot, rx_slot in enumerate(rng.sample(range(512), 512)):
             for q in rings():
+                slot = tx_slot if q.kind == TX else rx_slot
                 address = q.base + 16 * slot
                 base = 0x200080 + q.kind * 0x800000 + 4096 * slot + turn * 0x2000000
                 length = q.capacity or rng.randint(64, 1514)

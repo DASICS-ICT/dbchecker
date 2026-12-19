@@ -67,6 +67,35 @@ class TestModel(unittest.TestCase):
         self.assertEqual(m.data(42, LIMIT + base, 64, True), base)
         self.assertIsNone(m.data(42, b, 64, True))
 
+    def test_dynamic_tx(self):
+        for n in (64, 128, 256, 512):
+            m = Checker(*rings(n))
+            for span in (1, 7, 32, n - 42, 5, 13):
+                start = m.tx_head
+                order = [(start+i) % n for i in range(span)]
+                for slot in order:
+                    m.fetch(42, 0x110000+16*slot, descriptor(TX, 0x300080, 64, slot == order[-1]))
+                keys = m.complete(42, 0x110000+16*order[-1], done(TX))
+                self.assertEqual(keys, [(TX, s) for s in order])
+                self.assertEqual(m.tx_head, start)
+                self.assertEqual(m.closing, set(keys))
+                m.response(keys)
+                self.assertEqual(m.tx_head, (start+span) % n)
+                self.assertFalse(m.entries)
+            m.fetch(42, 0x110000+16*(m.tx_head+1), descriptor(TX, 0x300080, 64))
+            with self.assertRaisesRegex(Fault, '3'):
+                m.complete(42, 0x110000+16*(m.tx_head+1), done(TX))
+            self.assertFalse(m.closing)
+
+    def test_failed_tx_response(self):
+        m = Checker(*rings())
+        m.fetch(42, 0x110000, descriptor(TX, 0x300080, 64)*3)
+        keys = m.complete(42, 0x110020, done(TX))
+        with self.assertRaisesRegex(Fault, '5'):
+            m.response(keys, False)
+        self.assertEqual(m.tx_head, 0)
+        self.assertEqual(m.closing, {(TX, i) for i in range(3)})
+
     def test_bounds(self):
         with self.assertRaisesRegex(Fault, '1'):
             Checker(rings()[0], Ring(42, 0x100000, 1024, TX, 0))

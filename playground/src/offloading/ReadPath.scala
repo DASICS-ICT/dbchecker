@@ -38,8 +38,8 @@ class ReadPath(top: Offloading) {
   val lastStart = Reg(UInt(49.W))
   val row = RegNext(req.row)
   val hit = table.active(row) && !table.close(row)
-  val pendingDD = wr.classify || (wr.ddPending && wr.ring.contains(row))
-  val blocked = wr.classify || (wr.ddPending && wr.ring.intersects(ring)) ||
+  val pendingDD = wr.classify || (wr.ddPending && wr.completion.contains(row))
+  val blocked = wr.classify || (wr.ddPending && wr.completion.intersects(ring)) ||
     ((table.closing | table.close) & ring.mask).orR
   val queue = Mux(ctrl.rings(0).tx, ctrl.rings(0), ctrl.rings(1))
   val access = table.data(1)

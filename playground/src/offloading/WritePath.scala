@@ -20,10 +20,13 @@ class CapturedWrite extends Bundle {
   */
 class WritePath(top: Offloading) {
   import top.{ctrl, table, upstream, downstream}
-  val capture :: bounds :: decode :: slots :: check :: verify :: lookup :: decide :: drain :: enqueue :: waitDD :: reject :: Nil = Enum(12)
+  val capture :: bounds :: decode :: slots :: check :: verify :: lookup :: decide :: validateTX :: drain :: enqueue :: waitDD :: reject :: Nil = Enum(13)
   val state = RegInit(capture)
   val req = Reg(new Request)
   val ring = new RingAccess(req, ctrl.rings, write = true)
+  val txHead = RegInit(0.U(9.W))
+  val completion = new Completion(ring, txHead)
+  when(ctrl.clear) { txHead := 0.U }
   val fault = WireDefault(0.U.asTypeOf(new Fault))
   val deny = WireDefault(false.B)
   val rxPending = new Outstanding
@@ -67,7 +70,8 @@ class WritePath(top: Offloading) {
 
   val paired = (addr.valid || upstream.aw.fire) && (data.valid || upstream.w.fire)
   val classify = (state === capture && paired) || state === bounds || state === decode || state === slots
-  val ddPending = ring.hit && (state === check || state === verify || state === drain)
+  val ddPending = ring.hit && (state === check || state === verify ||
+    state === validateTX || state === drain)
   addr.ready := state === capture && data.valid && commands.io.enq.ready
   when(addr.fire) {
     req := addr.bits
@@ -128,8 +132,10 @@ class WritePath(top: Offloading) {
         close := UIntToOH(row, 1024)
         bad(2.U, slot)
       }.elsewhen(last) {
-        when(ring.hit) {
-          close := ring.mask
+        when(ring.hit && ring.tx) {
+          state := validateTX
+        }.elsewhen(ring.hit) {
+          close := completion.mask
           state := drain
         }.elsewhen(!req.tagged(rx, true) || !table.active(req.row) || !(any || beat.strb.orR)) {
           deny := true.B
@@ -148,7 +154,21 @@ class WritePath(top: Offloading) {
       }.otherwise { state := enqueue }
   }
 
-  val waitData = top.tx.intersects(ring) || rxPending.intersects(ring)
+  // Include descriptors without RS. Reject holes and a physical DD burst
+  // straddling the head (it would include rows outside the inferred range).
+  val missing = (completion.txMask & ~table.active(1023, 512)).orR
+  when(state === validateTX) {
+    when(ctrl.failed) { state := reject }
+      .elsewhen(missing || !completion.contains(ring.first)) {
+        bad(3.U, completion.last)
+        state := reject
+      }.otherwise {
+        close := completion.mask
+        state := drain
+      }
+  }
+
+  val waitData = top.tx.intersects(completion) || rxPending.intersects(completion)
   when(state === drain) {
     when(ctrl.failed) { state := reject }
       .elsewhen(!waitData) { state := enqueue }
@@ -167,7 +187,7 @@ class WritePath(top: Offloading) {
     bank := bank + 1.U
     runningId := req.a.id
     when(ring.hit) {
-      assert(!waitData && (table.closing & ring.mask) === ring.mask)
+      assert(!waitData && (table.closing & completion.mask) === completion.mask)
       state := waitDD
     }.otherwise {
       rxPending.push := true.B
@@ -220,7 +240,10 @@ class WritePath(top: Offloading) {
     }
     when(ack.bits.dd) {
       assert(state === waitDD)
-      when(!badB) { table.retire := ring.mask }
+      when(!badB) {
+        table.retire := completion.mask
+        when(ring.tx) { txHead := completion.next }
+      }
       state := capture
     }.otherwise { rxPending.pop := true.B }
   }

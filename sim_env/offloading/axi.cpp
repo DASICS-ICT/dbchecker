@@ -211,8 +211,9 @@ void replayPMD(const char* path) {
     std::ifstream ring(path, std::ios::binary);
     CHECK(ring.good());
     config(64); start();
-    unsigned slot = 0;
-    for (unsigned length : {64, 512, 1500}) {
+    const unsigned lengths[] = {64,512,1500};
+    for (unsigned slot=0; slot<32; ++slot) {
+        unsigned length = lengths[slot%3];
         Word rx, tx;
         CHECK(ring.read(reinterpret_cast<char*>(rx.data()), 16));
         CHECK(ring.read(reinterpret_cast<char*>(tx.data()), 16));
@@ -220,7 +221,9 @@ void replayPMD(const char* path) {
         CHECK(rxBase && txBase && rxBase <= MASK && txBase <= MASK);
         u64 rp = (slot + 1)*TAG + rxBase, tp = (slot + 513)*TAG + txBase;
         fetch(RX + slot*16, rx, desc(rp));
-        fetch(TX + slot*16, tx, desc(tp, length));
+        Word expected = desc(tp, length);
+        if (slot != 31) expected[2] &= ~0x08000000u;
+        fetch(TX + slot*16, tx, expected);
         sendWrite(rp, {slot,1,2,3});
         ar(tp + length-1, 0); memoryAR(); memoryR({}); r({});
         ar(tp + length, 0); r({},true,2);
@@ -231,11 +234,17 @@ void replayPMD(const char* path) {
         r(laneWord(ones, rem ? (1u << rem) - 1 : 0xffffu));
         ar(tailBeat + 16, 4, 1); r({}, true, 2);
         sendWrite(RX + slot*16, {0,0,3,length});
-        sendWrite(TX + slot*16, txdd);
         sendWrite(rp, {}, false);
-        ++slot;
     }
-    CHECK(ring.peek() == EOF && reg(4) == 1 && reg(24) == 9);
+    sendWrite(TX + 31*16, txdd);
+    ring.seekg(0);
+    for (unsigned slot=0; slot<32; ++slot) {
+        Word rx, tx;
+        CHECK(ring.read(reinterpret_cast<char*>(rx.data()), 16));
+        CHECK(ring.read(reinterpret_cast<char*>(tx.data()), 16));
+        ar((slot+513)*TAG + (u64(tx[1])<<32) + tx[0]); r({},true,2);
+    }
+    CHECK(ring.peek() == EOF && reg(4) == 1 && reg(24) == 128);
     clear();
     std::cout << "PASS ARM64 PMD to RTL: 64, 512, 1500 bytes, RX and TX\n";
 }

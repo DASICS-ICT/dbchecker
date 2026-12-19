@@ -57,7 +57,7 @@ class Outstanding {
   val row = WireDefault(0.U(10.W))
   val empty = !valid.asUInt.orR
   val full = valid(put)
-  def intersects(r: RingAccess): Bool =
+  def intersects(r: Completion): Bool =
     VecInit(rows.indices.map(i => valid(i) && r.contains(rows(i)))).asUInt.orR
   when(push) {
     assert(!full)

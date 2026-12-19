@@ -81,9 +81,36 @@ class RingAccess(req: Request, qs: Vec[RingConfig], write: Boolean) {
   val first = Cat(tx, slot)
   val count = RegNext(((end - req.addr) >> 4)(5, 0))
   val mask = RegNext((((1.U(33.W) << count) - 1.U)(31, 0) << first)(1023, 0))
-  def contains(row: UInt): Bool = first <= row && row < (first +& count)
-  def intersects(that: RingAccess): Bool = first < (that.first +& that.count) &&
-    that.first < (first +& count)
+}
+
+/** RX covers the written slots. TX covers the circular interval from
+  * the oldest unreclaimed slot through the last written DD. The original
+  * AXI write stays unchanged. The writer holds its request until B.
+  */
+class Completion(ring: RingAccess, head: UInt) {
+  // Both ends are descriptor-aligned. Only nine slot bits are needed,
+  // including when the base is not aligned to the size of the ring.
+  val last = RegNext(ring.end(12, 4) - ring.q.base(12, 4) - 1.U)
+  val maxSlot = RegNext((ring.q.size(13, 4) - 1.U)(8, 0))
+  val next = Mux(last === maxSlot, 0.U, last + 1.U)
+  val wraps = head > last
+  val first = Mux(ring.tx, head, ring.slot)
+
+  private def overlaps(lo: UInt, hi: UInt): Bool =
+    Mux(ring.tx && wraps, lo <= last || hi >= first, lo <= last && hi >= first)
+  def contains(row: UInt): Bool =
+    row(9) === ring.tx && overlaps(row(8, 0), row(8, 0))
+  def intersects(read: RingAccess): Bool =
+    read.tx === ring.tx && overlaps(read.slot, read.slot + read.count - 1.U)
+
+  // Compute the bitmap in parallel while the writer checks the header.
+  // Small rings wrap at their configured depth, never at the bank limit.
+  val txMask = RegNext(VecInit((0 until 512).map { i =>
+    val beforeEnd = i.U <= last
+    val afterHead = i.U >= head
+    i.U <= maxSlot && Mux(wraps, afterHead || beforeEnd, afterHead && beforeEnd)
+  }).asUInt)
+  val mask = Mux(ring.tx, Cat(txMask, 0.U(512.W)), ring.mask)
 }
 
 object Descriptor {
@@ -93,7 +120,9 @@ object Descriptor {
   def length(word: UInt, tx: Bool): UInt = Mux(tx, word(79, 64), 2048.U)
   def valid(word: UInt, tx: Bool): Bool = {
     val len = length(word, tx)
-    val format = Mux(tx, word(95, 80) === "h2b30".U && len > 0.U &&
+    // RS (bit 27) controls reporting, not permission. Keep all other
+    // command bits fixed for the single-segment advanced data format.
+    val format = Mux(tx, (word(95, 80) & "hf7ff".U) === "h2330".U && len > 0.U &&
       len <= 1514.U && word(127, 96) === (len << 14), word(127, 64) === 0.U)
     format && word(63, 0) +& len <= (BigInt(1) << 48).U
   }
