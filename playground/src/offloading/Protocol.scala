@@ -66,7 +66,7 @@ class Request extends Bundle {
 }
 
 /** Hold the request through classification and issue. Stage the end address,
-  * region decode, slot bounds, and batch mask before issuing any AXI request.
+  * region decode and slot bounds before issuing any AXI request.
   */
 class RingAccess(req: Request, qs: Vec[RingConfig], write: Boolean) {
   val end = RegNext(req.end)
@@ -80,37 +80,36 @@ class RingAccess(req: Request, qs: Vec[RingConfig], write: Boolean) {
   val slot = RegNext(((req.addr - q.base) >> 4)(8, 0))
   val first = Cat(tx, slot)
   val count = RegNext(((end - req.addr) >> 4)(5, 0))
-  val mask = RegNext((((1.U(33.W) << count) - 1.U)(31, 0) << first)(1023, 0))
+  // At most 32 consecutive descriptors, touching at most two groups.
+  def occupied(active: UInt): Bool = {
+    val groups = active.asTypeOf(Vec(32, UInt(32.W)))
+    val g = first(9, 5)
+    val window = Cat(groups(g + 1.U), groups(g))
+    val slots = ((1.U(33.W) << count) - 1.U)(31, 0)
+    (window & (slots << first(4, 0))).orR
+  }
 }
 
-/** RX covers the written slots. TX covers the circular interval from
-  * the oldest unreclaimed slot through the last written DD. The original
-  * AXI write stays unchanged. The writer holds its request until B.
+/** The first TX DD can free an arbitrary circular interval. Consecutive
+  * DDs in the same burst start at the head advanced by the preceding DD.
   */
-class Completion(ring: RingAccess, head: UInt) {
-  // Both ends are descriptor-aligned. Only nine slot bits are needed,
-  // including when the base is not aligned to the size of the ring.
-  val last = RegNext(ring.end(12, 4) - ring.q.base(12, 4) - 1.U)
-  val maxSlot = RegNext((ring.q.size(13, 4) - 1.U)(8, 0))
-  val next = Mux(last === maxSlot, 0.U, last + 1.U)
-  val wraps = head > last
-  val first = Mux(ring.tx, head, ring.slot)
-
+class Completion(ring: RingAccess, head: UInt, slot: UInt) {
+  val last = ring.slot + ring.count - 1.U
+  val maxSlot = (ring.q.size(13, 4) - 1.U)(8, 0)
+  val next = Mux(slot === maxSlot, 0.U, slot + 1.U)
+  val first = Mux(ring.tx, head, slot)
   private def overlaps(lo: UInt, hi: UInt): Bool =
-    Mux(ring.tx && wraps, lo <= last || hi >= first, lo <= last && hi >= first)
+    Mux(first > last, lo <= last || hi >= first, lo <= last && hi >= first)
   def contains(row: UInt): Bool =
     row(9) === ring.tx && overlaps(row(8, 0), row(8, 0))
   def intersects(read: RingAccess): Bool =
     read.tx === ring.tx && overlaps(read.slot, read.slot + read.count - 1.U)
 
-  // Compute the bitmap in parallel while the writer checks the header.
-  // Small rings wrap at their configured depth, never at the bank limit.
-  val txMask = RegNext(VecInit((0 until 512).map { i =>
-    val beforeEnd = i.U <= last
-    val afterHead = i.U >= head
-    i.U <= maxSlot && Mux(wraps, afterHead || beforeEnd, afterHead && beforeEnd)
-  }).asUInt)
-  val mask = Mux(ring.tx, Cat(txMask, 0.U(512.W)), ring.mask)
+  private def through(end: UInt): UInt = ((1.U(513.W) << (end +& 1.U)) - 1.U)(511, 0)
+  val fromHead = (Fill(512, 1.U(1.W)) << head)(511, 0)
+  val txMask = Mux(head > slot, (fromHead & through(maxSlot)) | through(slot),
+    fromHead & through(slot))
+  val mask = Mux(ring.tx, Cat(txMask, 0.U(512.W)), UIntToOH(slot, 512).pad(1024))
 }
 
 object Descriptor {

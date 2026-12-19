@@ -54,7 +54,6 @@ class Checker:
                        for q in enabled for t in enabled)):
             raise Fault(1)
         self.entries = {}
-        self.closing = set()
         self.denied = 0
         self.tx_head = 0
 
@@ -68,8 +67,6 @@ class Checker:
 
     def fetch(self, source, addr, data):
         q, keys = self.slots(source, addr, len(data))
-        if any(key in self.closing for key in keys):
-            raise BlockingIOError
         if any(key in self.entries for key in keys):
             raise Fault(3)
         result = bytearray(data)
@@ -91,17 +88,14 @@ class Checker:
         tag, base = divmod(addr, LIMIT)
         kind = RX if write else TX
         entry = next((v for key, v in self.entries.items()
-                      if key[0] == kind and tag == index(*key) and key not in self.closing), None)
+                      if key[0] == kind and tag == index(*key)), None)
         if entry and (entry.write if write else entry.read) and source == self.rings[kind].source and size > 0:
-            if write:
-                if entry.base <= base and base + size <= entry.end:
-                    return base
-            elif beat in (1, 2, 4, 8, 16) and size % beat == 0:
+            if beat in (1, 2, 4, 8, 16) and size % beat == 0:
                 aligned = base & ~(beat - 1)
                 end = aligned + size
                 if (0 < size <= 512 and (base >> 12) == ((end - 1) >> 12)
-                        and base < entry.end and aligned + beat > entry.base
-                        and end - beat < entry.end):
+                        and (entry.base <= base and end <= entry.end if write else
+                             base < entry.end and aligned + beat > entry.base and end - beat < entry.end)):
                     return base
         self.denied = min(0xffffffff, self.denied + 1)
         return None
@@ -127,36 +121,31 @@ class Checker:
 
     def complete(self, source, addr, data):
         q, keys = self.slots(source, addr, len(data))
-        malformed = False
-        for i, k in enumerate(keys):
+        committed = []
+        for i, key in enumerate(keys):
             _, status, tail = unpack('<QII', data[i*16:i*16+16])
-            if (k not in self.entries or k in self.closing
-                    or not ((status if q.kind == RX else tail) & 1)):
+            if not (status if q.kind == RX else tail) & 1:
+                raise Fault(3)
+            covered = [key]
+            if q.kind == TX:
+                count = q.size // 16
+                span = (key[1] - self.tx_head) % count + 1
+                covered = [(TX, (self.tx_head + j) % count) for j in range(span)]
+            if any(k not in self.entries for k in covered):
                 raise Fault(3)
             if q.kind == RX and (not status & 2 or tail & 65535 > q.capacity):
-                malformed = True
-        if q.kind == TX:
-            if any(kind == TX for kind, _ in self.closing):
-                raise BlockingIOError
-            count = q.size // 16
-            span = (keys[-1][1] - self.tx_head) % count + 1
-            covered = [(TX, (self.tx_head + i) % count) for i in range(span)]
-            if not set(keys) <= set(covered) or any(k not in self.entries for k in covered):
-                raise Fault(3)
-            keys = covered
-        self.closing.update(keys)
-        if malformed:
-            raise Fault(2)
-        return keys
+                raise Fault(2)
+            for k in covered:
+                del self.entries[k]
+            committed.extend(covered)
+            if q.kind == TX:
+                self.tx_head = (key[1] + 1) % count
+        return committed
 
     def response(self, keys, ok=True):
+        # A delayed B carries no authority over a new occupant of a slot.
         if not ok:
             raise Fault(5)
-        if keys[0][0] == TX:
-            self.tx_head = (keys[-1][1] + 1) % (self.rings[TX].size // 16)
-        for key in keys:
-            self.closing.remove(key)
-            del self.entries[key]
 
 
 def descriptor(kind, base, length, rs=True):

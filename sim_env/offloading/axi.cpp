@@ -249,10 +249,160 @@ void replayPMD(const char* path) {
     std::cout << "PASS ARM64 PMD to RTL: 64, 512, 1500 bytes, RX and TX\n";
 }
 
+// Exercise the same wrapper as the platform, without resetting between modes.
+void comparePaths() {
+    constexpr unsigned status=0x20, magic=0x41420000;
+    config();
+    CHECK(reg(status)==magic);
+    mmio(status, 1, 2);
+    mmio(0, magic+1, 2, 7);
+    mmio(0, magic+1);
+    CHECK(reg(4)==1 && reg(status)==magic+1);
+    mmio(0, 1, 2);
+    mmio(0, magic+1, 2);
+    // Direct AR, backpressure and unmodified descriptor data.
+    U(arid)=5; U(araddr)=TX; U(arsize)=4; U(arlen)=0; U(arburst)=1;
+    U(arvalid)=1; expectAR=true;
+    tick(3); CHECK(M(arvalid) && M(arid)==5 && M(araddr)==TX && !U(arready));
+    M(arready)=1; eval(); CHECK(U(arready)); tick();
+    U(arvalid)=M(arready)=0; expectAR=false;
+    auto raw=desc(TBASE,64);
+    std::copy(raw.begin(),raw.end(),&M(rdata)[0]);
+    M(rid)=5; M(rvalid)=M(rlast)=1; M(rresp)=0; tick(3);
+    CHECK(!M(rready) && U(rvalid) && U(rlast) && U(rid)==5);
+    CHECK(std::equal(raw.begin(),raw.end(),&U(rdata)[0]));
+    U(rready)=1; eval(); CHECK(M(rready)); tick();
+    U(rready)=M(rvalid)=0;
+    // W preceding AW, partial burst during STOP; retain bypass through B.
+    expectW=true; M(wready)=1;
+    w({1,2,3,4},0xff00,false);
+    CHECK(M(wdata)[0]==1 && M(wstrb)==0xff00 && !M(wlast));
+    expectW=false; M(wready)=0;
+    mmio(0,2); CHECK(reg(4)==2 && reg(status)==magic+3);
+    mmio(0,4,2);
+    expectW=true; M(wready)=1; w({5,6,7,8}); M(wready)=0; expectW=false;
+    CHECK(reg(4)==2);
+    M(awready)=1; expectAW=true; aw(BASE,4,2,9);
+    CHECK(M(awaddr)==BASE && M(awlen)==1 && M(awid)==9);
+    M(awready)=0; expectAW=false; tick(3);
+    CHECK(reg(4)==2 && reg(status)==magic+7);
+    M(bid)=9; M(bvalid)=1; M(bresp)=0; tick(3);
+    CHECK(U(bvalid) && U(bid)==9 && !M(bready));
+    U(bready)=1; eval(); CHECK(M(bready)); tick(); M(bvalid)=U(bready)=0;
+    tick(2); CHECK(reg(4)==3 && reg(status)==magic+6);
+    mmio(0,4); CHECK(reg(status)==magic);
+    // Next run must be checked, with the same setup and no device reset.
+    for (unsigned i=0; i<6; ++i) {
+        unsigned f[]={DEVICE,unsigned(TX),0,8192,2,0};
+        mmio(0x120+4*i,f[i]);
+    }
+    start(); mmio(0,magic+1,2);
+    fetch(TX,raw,desc(TP,64));
+    ar(TP); memoryAR(); memoryR({}); r({});
+    sendWrite(TX,txdd);
+    CHECK(reg(status)==magic+0x58);
+    ar(TBASE); r({},true,2);
+    CHECK(reg(24)==1 && reg(status)==magic+0xd8);
+    clear();
+    config(); mmio(0,magic+1);
+    expectAR=true; M(arready)=1; ar(BASE); M(arready)=0; expectAR=false;
+    mmio(0,2); CHECK(reg(4)==2);
+    M(rvalid)=1; M(rlast)=1; M(rid)=7; M(rresp)=2;
+    tick(2); CHECK(U(rvalid) && U(rresp)==2 && !M(rready));
+    U(rready)=1; tick(); M(rvalid)=U(rready)=0; M(rresp)=0; tick(2);
+    CHECK(reg(4)==3 && reg(status)==magic+0x82);
+    mmio(0,4); CHECK(reg(status)==magic);
+    std::cout << "PASS Native / checked AXI, path activity, mode lock, W-before-AW, STOP through delayed R and B\n";
+}
+
+// Both modes receive identical original descriptors and payloads. The DMA
+// addresses used by the mock device come from the returned descriptor.
+void pairedTraffic() {
+    constexpr unsigned magic=0x41420000;
+    for (bool native : {false,true}) {
+        config(64);
+        mmio(0,native ? magic+1 : 1);
+        CHECK(reg(4)==1 && reg(0x20)==magic+native);
+        auto read=[&](u64 address, Word value) {
+            if (native) {
+                expectAR=true; M(arready)=1;
+                ar(address); CHECK(M(araddr)==address && M(arid)==7);
+                M(arready)=0; expectAR=false;
+            } else {
+                ar(address); memoryAR();
+            }
+            std::copy(value.begin(),value.end(),&M(rdata)[0]);
+            M(rvalid)=M(rlast)=1; M(rid)=7; M(rresp)=0;
+            U(rready)=1;
+            bool sent=false;
+            Word result{};
+            for (int t=0; ; ++t) {
+                CHECK(t<32); eval();
+                bool received=U(rvalid);
+                if (received) {
+                    CHECK(U(rid)==7 && U(rlast) && !U(rresp));
+                    std::copy_n(&U(rdata)[0],4,result.begin());
+                }
+                sent |= M(rready) && M(rvalid);
+                tick();
+                if (sent) M(rvalid)=0;
+                if (received) break;
+            }
+            CHECK(sent);
+            U(rready)=0;
+            return result;
+        };
+        auto write=[&](u64 address, Word value) {
+            if (!native) { sendWrite(address,value); return; }
+            expectAW=true; M(awready)=1; aw(address);
+            CHECK(M(awaddr)==address && M(awid)==3);
+            M(awready)=0; expectAW=false;
+            expectW=true; M(wready)=1; w(value);
+            CHECK(M(wstrb)==65535 && M(wlast));
+            CHECK(std::equal(value.begin(),value.end(),&M(wdata)[0]));
+            M(wready)=0; expectW=false;
+            M(bid)=3; M(bvalid)=U(bready)=1; M(bresp)=0;
+            eval(); CHECK(M(bready) && U(bvalid) && U(bid)==3 && !U(bresp));
+            tick(); M(bvalid)=U(bready)=0;
+        };
+        auto rx=read(RX,desc(BASE)), tx=read(TX,desc(TBASE,64));
+        CHECK(rx==desc(native?BASE:RP) && tx==desc(native?TBASE:TP,64));
+        auto pointer=[](Word w){ return (u64(w[1])<<32) | w[0]; };
+        for (unsigned i=0;i<4;++i) {
+            Word payload={i,2,3,4};
+            write(pointer(rx)+i*16,payload);
+            CHECK(read(pointer(tx)+i*16,payload)==payload);
+        }
+        write(RX,rxdd); write(TX,txdd);
+        CHECK(reg(0x20)==magic+(native?0x07:0x78) && reg(24)==0 && reg(4)==1);
+        clear();
+    }
+    std::cout << "PASS identical RX/TX descriptor and 64-byte traffic in Native and checked modes\n";
+}
+
 void tests();
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     CHECK(argc == 2 || argc == 3);
+    // Trusted AXI contract violations must trip their exact RTL assertion.
+    if (std::string(argv[1]) == "--contract") {
+        CHECK(argc==3);
+        config(); start();
+        std::string kind=argv[2];
+        if (kind=="wlast") { aw(RX,4,2); w(rxdd); }
+        else if (kind=="bid") {
+            fetch(RX,desc(BASE),desc(RP)); aw(RP); w({}); forward({{}});
+            U(awid)=4; memoryB();
+        } else {
+            ar(RX,4,kind=="early" ? 2 : 1); memoryAR();
+            if (kind=="rid") U(arid)=6;
+            memoryR(desc(BASE),kind!="late");
+        }
+        tick(16);
+        return 0;
+    }
+    comparePaths();
+    pairedTraffic();
     tests();
     replay(argv[1]);
     if (argc == 3) replayPMD(argv[2]);

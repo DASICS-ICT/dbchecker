@@ -48,3 +48,13 @@ if args.arm_board:
     run(sys.executable, '-B', here/'pmd_rings.py', args.arm_board.resolve(), out)
     inputs.append(out/'pmd-rings.bin')
 run(obj/'Vdbchecker_wrapper', *inputs)
+
+# These isolated negative tests must fail on the named contract, never
+# on a generic timeout or an unrelated assertion.
+for case, contract in [('early', 'memory R'), ('late', 'memory R'), ('rid', 'memory R'),
+                       ('bid', 'memory B'), ('wlast', 'bridge WLAST')]:
+    result = subprocess.run([obj/'Vdbchecker_wrapper', '--contract', case],
+                            cwd=out, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if not result.returncode or f'Assertion failed: {contract} contract' not in result.stdout:
+        raise RuntimeError(f'{case}: expected {contract} assertion, got {result.stdout}')
+    print('PASS contract assertion:', case)

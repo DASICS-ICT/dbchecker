@@ -4,10 +4,12 @@ import axi._
 import chisel3._
 import chisel3.util._
 
-class WriteCommand extends Bundle {
-  val a = new AxiAddr(64, 128, 5)
-  val bank = UInt(2.W)
-  val dd = Bool()
+class WriteResponse extends Bundle {
+  val id = UInt(5.W)
+  val address = UInt(48.W)
+  val rxData = Bool()
+  val local = Bool()
+  val invalid = Bool()
 }
 
 class CapturedWrite extends Bundle {
@@ -15,130 +17,94 @@ class CapturedWrite extends Bundle {
   val running = Bool()
 }
 
-/** Validate one W beat per cycle in parallel with replay of previously
-  * approved bursts. No AW/W is issued before the final strobe is checked.
+class WriteOutput extends Bundle {
+  val beat = new AxiWriteData(128)
+  val split = Bool()
+  val size = UInt(3.W)
+}
+
+/** Check data writes once at AW. For ring writes the unit of validation,
+  * retirement and forwarding is one complete 16-byte descriptor.
   */
 class WritePath(top: Offloading) {
   import top.{ctrl, table, upstream, downstream}
-  val capture :: bounds :: decode :: slots :: check :: verify :: lookup :: decide :: validateTX :: drain :: enqueue :: waitDD :: reject :: Nil = Enum(13)
+  val capture :: bounds :: decode :: slots :: check :: lookup :: decide :: send :: reject :: Nil = Enum(9)
   val state = RegInit(capture)
   val req = Reg(new Request)
   val ring = new RingAccess(req, ctrl.rings, write = true)
   val txHead = RegInit(0.U(9.W))
-  val completion = new Completion(ring, txHead)
+  val slot = Reg(UInt(9.W))
+  val completion = new Completion(ring, txHead, Mux(state === check, ring.slot, slot))
   when(ctrl.clear) { txHead := 0.U }
   val fault = WireDefault(0.U.asTypeOf(new Fault))
   val deny = WireDefault(false.B)
-  val rxPending = new Outstanding
+  val rxPending = RegInit(0.U(4.W))
+  val responses = Module(new Queue(new WriteResponse, 8))
+  val ack = responses.io.deq
+  val record = responses.io.enq
   val runningId = Reg(UInt(5.W))
+  val awSent = RegInit(false.B)
+  val wDone = RegInit(false.B)
+  val started = RegInit(false.B)
+  val poison = RegInit(false.B)
+  val cursor = RegInit(0.U(8.W))
+  val offset = Reg(UInt(4.W))
+  val partial = RegInit(0.U(128.W))
+  val incomplete = RegInit(false.B)
 
-  // AW and W can arrive in either order, including an entire narrow burst.
-  val addresses = Module(new Queue(new Request, 8))
-  val words = Module(new Queue(new CapturedWrite, 256))
-  val addr = addresses.io.deq
+  // W may precede AW. A single skid beat suffices with AXI backpressure.
+  val words = Module(new Queue(new CapturedWrite, 1, pipe = true))
   val data = words.io.deq
-  addresses.io.enq.valid := upstream.aw.valid
-  addresses.io.enq.bits.a := upstream.aw.bits
-  addresses.io.enq.bits.source := top.source(upstream.aw.bits.id)
-  addresses.io.enq.bits.admitted := ctrl.running
-  upstream.aw.ready := addresses.io.enq.ready
-  words.io.enq.valid := upstream.w.valid
+  words.io.enq.valid := upstream.w.valid && !ctrl.busy
   words.io.enq.bits.beat := upstream.w.bits
   words.io.enq.bits.running := ctrl.running
-  upstream.w.ready := words.io.enq.ready
+  upstream.w.ready := words.io.enq.ready && !ctrl.busy
+  upstream.aw.ready := state === capture && !ctrl.busy
+  // While decoding an untagged AW, interlock only its own ring.
+  val header = Mux(upstream.aw.fire, upstream.aw.bits.addr, req.a.addr)
+  val decoding = upstream.aw.fire || state === bounds || state === decode || state === slots
+  val candidate = ctrl.rings.map(q => q.enabled && q.base <= header && header < q.end)
+  def classifying(tx: Bool): Bool = decoding && ctrl.rings.indices.map { i =>
+    candidate(i) && ctrl.rings(i).tx === tx
+  }.reduce(_ || _)
+  val ddPending = ring.hit && (state === check || (state === send && !wDone && !poison))
 
-  val commands = Module(new Queue(new WriteCommand, 4))
-  val bank = RegInit(0.U(2.W))
-  val fifo = Mem(1024, new AxiWriteData(128))
-  val cursor = RegInit(0.U(8.W))
-  val offset = Reg(UInt(10.W))
-  val row = Reg(UInt(10.W))
-  val partial = Reg(UInt(128.W))
-  val lo = Reg(UInt(49.W))
-  val hi = Reg(UInt(49.W))
-  val any = RegInit(false.B)
-  val invalid = RegInit(false.B)
-  val beat = data.bits.beat
-  val last = cursor === req.a.len
-  val rx = Mux(ctrl.rings(0).kind === 1.U, ctrl.rings(0), ctrl.rings(1))
-  val q = table.lookup(0)
-  q.valid := false.B
-  q.bits := req.row(8, 0)
-  val close = WireDefault(0.U(1024.W))
-  table.close := RegNext(close, 0.U)
-  table.retire := 0.U
-
-  val paired = (addr.valid || upstream.aw.fire) && (data.valid || upstream.w.fire)
-  val classify = (state === capture && paired) || state === bounds || state === decode || state === slots
-  val ddPending = ring.hit && (state === check || state === verify ||
-    state === validateTX || state === drain)
-  addr.ready := state === capture && data.valid && commands.io.enq.ready
-  when(addr.fire) {
-    req := addr.bits
-    // Stopping may separate an already accepted AW from its W or vice versa.
-    req.admitted := addr.bits.admitted || data.bits.running
+  when(upstream.aw.fire) {
+    req.a := upstream.aw.bits
+    req.source := top.source(upstream.aw.bits.id)
+    req.admitted := ctrl.running || (data.valid && data.bits.running)
     state := bounds
     cursor := 0.U
     partial := 0.U
-    any := false.B
-    invalid := false.B
+    incomplete := false.B
+    awSent := false.B
+    wDone := false.B
+    started := false.B
+    poison := false.B
   }
   when(state === bounds) { state := decode }
   when(state === decode) { state := slots }
   when(state === slots) { state := check }
-  def bad(code: UInt, slot: UInt): Unit = {
-    fault.record(code, req.addr, Mux(ring.hit, ring.group, 65535.U), Mux(ring.hit, slot, 65535.U))
-    invalid := true.B
-  }
+
+  val rx = Mux(ctrl.rings(0).kind === 1.U, ctrl.rings(0), ctrl.rings(1))
+  val q = table.lookup(0)
+  q.valid := false.B
+  q.bits := req.row(8, 0)
+  val sameId = !ack.valid || runningId === req.a.id
   when(state === check) {
     offset := req.aligned(3, 0)
-    row := ring.first
-    state := verify
-    when(!req.admitted || ctrl.failed) { invalid := true.B }
-      .elsewhen(!ring.burst || (ring.hit && !ring.valid)) { bad(4.U, ring.slot) }
-  }
-
-  // Use the actual strobed byte range, including unaligned and sparse writes.
-  val lanes = req.lanes(offset, cursor === 0.U)
-  // Valid bursts cannot cross 4 KiB. Include the carry at the exclusive end.
-  val line = Cat(req.addr(47, 12), req.addr(11, 4) + offset(9, 4))
-  val firstByte = Cat(line, PriorityEncoder(beat.strb))
-  val limit = Cat(line, ~PriorityEncoder(Reverse(beat.strb))) +& 1.U
-  val assembled = partial | (beat.data & FillInterleaved(8, lanes))
-  val endSlot = (offset(3, 0) +& req.bytes) === 16.U
-  val slot = row(8, 0)
-  val hasDD = Mux(ring.tx, assembled(96), assembled(64))
-  val badRx = !ring.tx && (!assembled(65) || assembled(111, 96) > 2048.U)
-  data.ready := state === verify
-  when(data.fire) {
-    fifo.write(Cat(bank, cursor), beat)
-    cursor := cursor + 1.U
-    offset := offset + req.bytes
-    when(endSlot) { row := row + 1.U }
-    partial := Mux(endSlot, 0.U, assembled)
-    when(beat.strb.orR) {
-      when(!any) { lo := firstByte }
-      hi := limit
-      any := true.B
-    }
-    // Keep consuming through WLAST even after an early validation failure.
-    when(beat.last) { state := reject }
-    when(invalid || ctrl.failed) { invalid := true.B }
-      .elsewhen(last =/= beat.last || (beat.strb & ~lanes).orR || (ring.hit && beat.strb =/= lanes)) {
-        bad(4.U, slot)
-      }.elsewhen(ring.hit && endSlot && (!hasDD || !table.active(row))) {
-        bad(3.U, slot)
-      }.elsewhen(ring.hit && endSlot && badRx) {
-        close := UIntToOH(row, 1024)
-        bad(2.U, slot)
-      }.elsewhen(last) {
-        when(ring.hit && ring.tx) {
-          state := validateTX
-        }.elsewhen(ring.hit) {
-          close := completion.mask
-          state := drain
-        }.elsewhen(!req.tagged(rx, true) || !table.active(req.row) || !(any || beat.strb.orR)) {
+    slot := ring.slot
+    when(!req.admitted || top.stopping) { state := reject }
+      .elsewhen(ring.hit && (!ring.burst || !ring.valid)) {
+        fault.record(4.U, req.addr, ring.group)
+        state := reject
+      }.elsewhen(sameId && record.ready) {
+        when(ring.hit) {
+          // Preserve RX packet-before-descriptor order across addresses.
+          when(ring.tx || !rxPending.orR) { state := send }
+        }.elsewhen(!ring.burst || !req.tagged(rx, true) || !table.active(req.row)) {
           deny := true.B
+          state := reject
         }.otherwise {
           q.valid := true.B
           state := lookup
@@ -147,106 +113,114 @@ class WritePath(top: Offloading) {
   }
   when(state === lookup) { state := decide }
   when(state === decide) {
-    when(ctrl.failed) { state := reject }
-      .elsewhen(!table.active(req.row) || !table.data(0).permitsWrite(lo, hi)) {
+    when(top.stopping) { state := reject }
+      .elsewhen(!table.active(req.row) || !table.data(0).permitsWrite(req.addr, ring.end)) {
         deny := true.B
         state := reject
-      }.otherwise { state := enqueue }
+      }.otherwise { state := send }
   }
 
-  // Include descriptors without RS. Reject holes and a physical DD burst
-  // straddling the head (it would include rows outside the inferred range).
-  val missing = (completion.txMask & ~table.active(1023, 512)).orR
-  when(state === validateTX) {
-    when(ctrl.failed) { state := reject }
-      .elsewhen(missing || !completion.contains(ring.first)) {
-        bad(3.U, completion.last)
-        state := reject
-      }.otherwise {
-        close := completion.mask
-        state := drain
+  val beat = data.bits.beat
+  val lanes = req.lanes(offset, cursor === 0.U)
+  val assembled = partial | (beat.data & FillInterleaved(8, lanes))
+  val endSlot = (offset +& req.bytes) === 16.U
+  val hasDD = Mux(ring.tx, assembled(96), assembled(64))
+  val badRx = !ring.tx && (!assembled(65) || assembled(111, 96) > 2048.U)
+  val missing = Mux(ring.tx, (completion.txMask & ~table.active(1023, 512)).orR,
+    !table.active(Cat(false.B, slot)))
+  val code = Mux(incomplete || beat.strb =/= lanes, 4.U,
+    Mux(!hasDD || missing, 3.U, Mux(badRx, 2.U, 0.U)))
+  val bad = poison || top.stopping || code.orR
+
+  // After a valid prefix AW is irrevocable. Complete its original length
+  // with all byte enables disabled from the first invalid slot onward.
+  val output = Module(new Queue(new WriteOutput, 1, pipe = true))
+  val put = output.io.enq
+  val sending = state === send && !wDone
+  val emit = !ring.hit || (endSlot && (started || !bad))
+  data.ready := (state === reject && !wDone) || (sending && (!emit || put.ready))
+  put.valid := sending && data.valid && emit
+  put.bits.size := req.a.size
+  put.bits.split := ring.hit && req.a.size =/= 4.U
+  put.bits.beat := beat
+  put.bits.beat.strb := beat.strb & lanes
+  when(ring.hit) {
+    put.bits.beat.data := Mux(bad, 0.U, assembled)
+    put.bits.beat.strb := Mux(bad, 0.U, "hffff".U)
+  }
+  table.retire := 0.U
+  when(data.fire) {
+    assert(beat.last === (cursor === req.a.len), "bridge WLAST contract")
+    cursor := cursor + 1.U
+    offset := offset + req.bytes
+    when(beat.last) { wDone := true.B }
+    when(sending && ring.hit) {
+      partial := Mux(endSlot, 0.U, assembled)
+      incomplete := !endSlot && (incomplete || beat.strb =/= lanes)
+      when(endSlot) {
+        slot := slot + 1.U
+        when(bad) {
+          poison := true.B
+          when(!poison && !top.stopping) { fault.record(code, req.addr, ring.group, slot) }
+          when(!started) { state := reject }
+        }.otherwise {
+          assert(put.fire)
+          started := true.B
+          table.retire := completion.mask
+          when(ring.tx) { txHead := completion.next }
+        }
       }
-  }
-
-  val waitData = top.tx.intersects(completion) || rxPending.intersects(completion)
-  when(state === drain) {
-    when(ctrl.failed) { state := reject }
-      .elsewhen(!waitData) { state := enqueue }
-  }
-  // Preserve AXI IDs. A change of ID fences older responses to keep the
-  // completion FIFO ordered. DD holds its slot mask through downstream B.
-  val admit = commands.io.enq
-  val room = !rxPending.full && (rxPending.empty || runningId === req.a.id)
-  admit.valid := state === enqueue && room && !ctrl.failed
-  admit.bits.a := req.a
-  admit.bits.a.addr := req.addr
-  admit.bits.dd := ring.hit
-  admit.bits.bank := bank
-  when(state === enqueue && ctrl.failed) { state := reject }
-  when(admit.fire) {
-    bank := bank + 1.U
-    runningId := req.a.id
-    when(ring.hit) {
-      assert(!waitData && (table.closing & completion.mask) === completion.mask)
-      state := waitDD
-    }.otherwise {
-      rxPending.push := true.B
-      rxPending.row := req.row
-      state := capture
     }
   }
 
-  val cmd = commands.io.deq
-  val sent = RegInit(0.U(8.W))
-  val awSent = RegInit(false.B)
-  val wSent = RegInit(false.B)
-  val responses = Module(new Queue(new WriteCommand, 8))
-  val sending = cmd.valid && responses.io.enq.ready
-  downstream.aw.valid := sending && !awSent
-  downstream.aw.bits := cmd.bits.a
-  downstream.w.valid := sending && !wSent
-  downstream.w.bits := fifo(Cat(cmd.bits.bank, sent))
+  // Neither AWVALID nor WVALID depends on the other channel's READY.
+  downstream.aw.valid := state === send && (!ring.hit || started) && !awSent
+  downstream.aw.bits := req.a
+  downstream.aw.bits.addr := req.addr
   when(downstream.aw.fire) { awSent := true.B }
-  when(downstream.w.fire) {
-    when(downstream.w.bits.last) { wSent := true.B }
-      .otherwise { sent := sent + 1.U }
+  val out = output.io.deq
+  val slice = RegInit(0.U(4.W))
+  val width = (1.U(5.W) << out.bits.size)(4, 0)
+  val endSlice = !out.bits.split || (slice +& width) === 16.U
+  downstream.w.valid := out.valid
+  downstream.w.bits := out.bits.beat
+  when(out.bits.split) {
+    val mask = (((1.U(17.W) << width) - 1.U)(15, 0) << slice)(15, 0)
+    downstream.w.bits.strb := out.bits.beat.strb & mask
+    downstream.w.bits.data := out.bits.beat.data & FillInterleaved(8, mask)
+    downstream.w.bits.last := out.bits.beat.last && endSlice
   }
-  cmd.ready := responses.io.enq.ready && (awSent || downstream.aw.fire) &&
-    (wSent || (downstream.w.fire && downstream.w.bits.last))
-  responses.io.enq.valid := cmd.fire
-  responses.io.enq.bits := cmd.bits
-  when(cmd.fire) {
-    sent := 0.U
-    awSent := false.B
-    wSent := false.B
-  }
+  out.ready := downstream.w.ready && endSlice
+  when(downstream.w.fire) { slice := Mux(endSlice, 0.U, slice + width) }
 
-  val ack = responses.io.deq
-  val b = downstream.b
-  val badB = b.bits.resp.orR || b.bits.id =/= ack.bits.a.id
-  val reply = Module(new Queue(new AxiWriteResp(5), 8))
-  val local = state === reject && rxPending.empty
-  b.ready := ack.valid && reply.io.enq.ready
-  ack.ready := b.fire
-  reply.io.enq.valid := b.fire || local
-  reply.io.enq.bits.id := Mux(local, req.a.id, ack.bits.a.id)
-  reply.io.enq.bits.resp := Mux(local || (badB && !b.bits.resp(1)), 2.U, b.bits.resp)
-  reply.io.enq.bits.user := 0.U
-  when(local && reply.io.enq.fire) { state := capture }
-  when(b.fire) {
-    when(badB) {
-      fault.record(5.U, ack.bits.a.addr, Mux(ack.bits.dd, ring.group, 65535.U),
-        Mux(ack.bits.dd, ring.slot, 65535.U))
-    }
-    when(ack.bits.dd) {
-      assert(state === waitDD)
-      when(!badB) {
-        table.retire := completion.mask
-        when(ring.tx) { txHead := completion.next }
-      }
-      state := capture
-    }.otherwise { rxPending.pop := true.B }
+  // Reserve a response entry before sending. No B can retire a slot.
+  val local = state === reject
+  record.valid := wDone && (local || awSent || downstream.aw.fire)
+  record.bits.id := req.a.id
+  record.bits.address := req.addr
+  record.bits.rxData := !local && !ring.hit
+  record.bits.local := local
+  record.bits.invalid := poison
+  when(record.fire) {
+    when(!local) { runningId := req.a.id }
+    state := capture
+    wDone := false.B
   }
+  val b = downstream.b
+  val reply = Module(new Queue(new AxiWriteResp(5), 8))
+  b.ready := ack.valid && !ack.bits.local && reply.io.enq.ready
+  ack.ready := reply.io.enq.ready && (ack.bits.local || b.valid)
+  reply.io.enq.valid := ack.valid && (ack.bits.local || b.valid)
+  reply.io.enq.bits.id := ack.bits.id
+  reply.io.enq.bits.resp := Mux(ack.bits.local || ack.bits.invalid, 2.U, b.bits.resp)
+  reply.io.enq.bits.user := 0.U
+  when(b.fire) {
+    assert(b.bits.id === ack.bits.id, "memory B contract")
+    when(b.bits.resp.orR) { fault.record(5.U, ack.bits.address) }
+  }
+  val inc = record.fire && record.bits.rxData
+  val dec = ack.fire && ack.bits.rxData
+  when(inc =/= dec) { rxPending := Mux(inc, rxPending + 1.U, rxPending - 1.U) }
   upstream.b <> reply.io.deq
-  val idle = state === capture && !addr.valid && !data.valid && rxPending.empty && !reply.io.deq.valid
+  val idle = state === capture && !data.valid && !out.valid && !ack.valid && !reply.io.deq.valid
 }

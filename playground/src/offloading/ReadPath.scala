@@ -21,35 +21,35 @@ class DescriptorBeat extends Bundle {
   * until the tagged last beat is consumed, so one grant writer suffices.
   */
 class ReadPath(top: Offloading) {
-  import top.{ctrl, table, upstream, downstream, wr, tx}
-  val free :: bounds :: decode :: slots :: mask :: check :: lookup :: decide :: issue :: collect :: finish :: reject :: Nil = Enum(12)
+  import top.{ctrl, table, upstream, downstream, wr}
+  val free :: bounds :: decode :: slots :: check :: lookup :: decide :: issue :: collect :: finish :: reject :: Nil = Enum(11)
   val state = RegInit(free)
   val req = Reg(new Request)
   val ring = new RingAccess(req, ctrl.rings, write = false)
   val fault = WireDefault(0.U.asTypeOf(new Fault))
   val deny = WireDefault(false.B)
-  val failed = ctrl.failed || top.writeError
-  val context = Module(new Queue(new ReadContext, tx.depth))
-  val returns = Module(new Queue(new AxiReadData(128, 5), 64))
+  val failed = top.stopping
+  val inflight = RegInit(0.U(4.W))
+  val context = Module(new Queue(new ReadContext, 8))
+  val returns = Module(new Queue(new AxiReadData(128, 5), 2, pipe = true))
   val runningId = Reg(UInt(5.W))
   val low = Reg(UInt(16.W))
   val high = Reg(UInt(16.W))
   val firstEnd = Reg(UInt(49.W))
   val lastStart = Reg(UInt(49.W))
   val row = RegNext(req.row)
-  val hit = table.active(row) && !table.close(row)
-  val pendingDD = wr.classify || (wr.ddPending && wr.completion.contains(row))
-  val blocked = wr.classify || (wr.ddPending && wr.completion.intersects(ring)) ||
-    ((table.closing | table.close) & ring.mask).orR
+  val hit = table.active(row)
+  val pendingDD = wr.classifying(true.B) || (wr.ddPending && wr.completion.contains(row))
+  val blocked = wr.classifying(ring.tx) || (wr.ddPending && wr.completion.intersects(ring))
   val queue = Mux(ctrl.rings(0).tx, ctrl.rings(0), ctrl.rings(1))
   val access = table.data(1)
   val q = table.lookup(1)
-  val room = !tx.full && (tx.empty || req.a.id === runningId)
-  q.valid := state === check && !ring.hit && req.tagged(queue, false) && hit && !pendingDD && room
+  val room = inflight < 8.U && (!inflight.orR || req.a.id === runningId)
+  q.valid := state === check && req.admitted && !failed && ring.burst && !ring.hit && req.tagged(queue, false) && hit && !pendingDD && room
   q.bits := row(8, 0)
   val cursor = RegInit(0.U(8.W))
-  val idle = state === free && tx.empty && !context.io.deq.valid
-  upstream.ar.ready := state === free
+  val idle = state === free && !inflight.orR && !context.io.deq.valid
+  upstream.ar.ready := state === free && !ctrl.busy
   when(upstream.ar.fire) {
     req.a := upstream.ar.bits
     req.admitted := ctrl.running
@@ -59,22 +59,21 @@ class ReadPath(top: Offloading) {
   }
   when(state === bounds) { state := decode }
   when(state === decode) { state := slots }
-  when(state === slots) { state := mask }
-  when(state === mask) { state := check }
+  when(state === slots) { state := check }
   when(state === check) {
     when(!req.admitted || failed) {
       state := reject
-    }.elsewhen(!ring.burst || (ring.hit && !ring.valid)) {
-      fault.record(4.U, req.addr, Mux(ring.hit, ring.group, 65535.U), Mux(ring.hit, ring.slot, 65535.U))
+    }.elsewhen(ring.hit && (!ring.burst || !ring.valid)) {
+      fault.record(4.U, req.addr, ring.group, ring.slot)
       state := reject
     }.elsewhen(ring.hit) {
-      when(!blocked && tx.empty && !context.io.deq.valid) {
-        when((table.active & ring.mask).orR) {
-          fault.record(3.U, req.addr, ring.group, ring.slot)
+      when(!blocked && room) {
+        when(ring.occupied(table.active)) {
+          fault.record(3.U, req.addr, ring.group)
           state := reject
         }.otherwise { state := issue }
       }
-    }.elsewhen(!req.tagged(queue, false) || !hit) {
+    }.elsewhen(!ring.burst || !req.tagged(queue, false) || !hit) {
       deny := true.B
       state := reject
     }.elsewhen(!pendingDD && room) { state := lookup }
@@ -91,8 +90,6 @@ class ReadPath(top: Offloading) {
         state := reject
       }.elsewhen(pendingDD) { state := check }
       .otherwise {
-        tx.push := true.B
-        tx.row := row
         runningId := req.a.id
         // Every beat intersects this contiguous mapping. Only the first
         // and last beat can have bytes outside it, even for narrow ARs.
@@ -114,8 +111,10 @@ class ReadPath(top: Offloading) {
     state := Mux(ring.hit, collect, free)
   }
 
-  // Handle short RLAST by synthesizing the missing error beats. Drain
-  // a long response through its actual RLAST before advancing the FIFO.
+  // Same-ID data responses precede the one pending ring response.
+  // Reserve room for all committed slots and every pipeline stage.
+  val credits = 5
+  val pending = RegInit(0.U(3.W))
   val r = downstream.r.bits
   val data = context.io.deq
   val ctx = data.bits
@@ -123,29 +122,17 @@ class ReadPath(top: Offloading) {
   val beat = RegInit(0.U(8.W))
   val offset = burst.aligned(3, 0) +& (beat << burst.a.size)
   val last = beat === burst.a.len
-  val fill = RegInit(false.B)
-  val excess = RegInit(false.B)
   val error = RegInit(0.U(2.W))
-  val badBeat = r.last =/= last || r.id =/= burst.a.id || r.resp.orR
-  val resp = Mux(error.orR, error, Mux(badBeat, Mux(r.resp(1), r.resp, 2.U), 0.U))
-  val ready = Mux(data.valid, returns.io.enq.ready, state === collect)
-  downstream.r.ready := !fill && (ready || excess)
-  val accept = !excess && ready && (fill || downstream.r.valid)
-  val complete = (accept && last && (r.last || fill)) || (excess && downstream.r.fire && r.last)
-  data.ready := complete
+  val resp = Mux(error.orR, error, r.resp)
+  downstream.r.ready := Mux(data.valid, returns.io.enq.ready, state === collect && pending < credits.U)
+  val accept = downstream.r.fire
+  data.ready := accept && last
   when(accept) {
-    error := resp
-    when(!fill && r.last && !last) { fill := true.B }
-    when(!fill && last && !r.last) { excess := true.B }
-    when(!last) { beat := beat + 1.U }
+    assert(r.id === burst.a.id && r.last === last, "memory R contract")
+    error := Mux(last, 0.U, resp)
+    beat := Mux(last, 0.U, beat + 1.U)
     when(data.valid && resp.orR && !error.orR) { fault.record(5.U, burst.addr) }
-  }
-  when(complete) {
-    beat := 0.U
-    error := 0.U
-    fill := false.B
-    excess := false.B
-    when(!data.valid) { state := finish }
+    when(!data.valid && last) { state := finish }
   }
 
   // The first and last grant bytes may lie inside a full-width PCIe beat.
@@ -202,8 +189,8 @@ class ReadPath(top: Offloading) {
     }
   }
 
-  // Capacity covers an entire 512 B ring burst even under continuous R stalls.
-  val tagged = Module(new Queue(new DescriptorBeat, 32))
+  // Stop accepting memory R beats when the tagged pipeline is full.
+  val tagged = Module(new Queue(new DescriptorBeat, credits))
   tagged.io.enq.valid := commitValid
   tagged.io.enq.bits := commit
   tagged.io.enq.bits.word := Mux(bad, 0.U, Descriptor.inject(commit.word, commit.row))
@@ -214,13 +201,18 @@ class ReadPath(top: Offloading) {
   val slice = RegInit(0.U(4.W))
   val endSlice = (slice +& req.bytes) === 16.U
   val finalSlice = endSlice && d.bits.last
-  val descOut = state === collect || state === finish
-  val local = state === reject && tx.empty
+  val descOut = !inflight.orR && (state === collect || state === finish)
+  val local = state === reject && !inflight.orR
   val result = returns.io.deq
   upstream.r.valid := result.valid || local || (descOut && d.valid && (!finalSlice || state === finish))
   upstream.r.bits := result.bits
   result.ready := upstream.r.ready
-  tx.pop := result.fire && result.bits.last
+  val push = context.io.enq.fire
+  val pop = result.fire && result.bits.last
+  when(push =/= pop) { inflight := Mux(push, inflight + 1.U, inflight - 1.U) }
+  val reserve = descBeat && endSlot
+  when(reserve =/= d.fire) { pending := Mux(reserve, pending + 1.U, pending - 1.U) }
+  assert(pending <= credits.U && inflight <= 8.U)
   when(descOut || local) {
     upstream.r.bits.id := req.a.id
     upstream.r.bits.resp := Mux(local, 2.U, d.bits.resp)

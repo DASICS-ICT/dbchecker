@@ -19,8 +19,6 @@ class TestModel(unittest.TestCase):
                 self.assertEqual(m.data(42, pointer, 64, q.kind == RX), a)
                 keys = m.complete(42, q.base, done(q.kind))
                 self.assertIsNone(m.data(42, pointer, 1, q.kind == RX))
-                with self.assertRaises(BlockingIOError):
-                    m.fetch(42, q.base, desc)
                 m.response(keys)
             self.assertEqual(m.denied, 2 + both)
             self.assertFalse(m.entries)
@@ -77,15 +75,15 @@ class TestModel(unittest.TestCase):
                     m.fetch(42, 0x110000+16*slot, descriptor(TX, 0x300080, 64, slot == order[-1]))
                 keys = m.complete(42, 0x110000+16*order[-1], done(TX))
                 self.assertEqual(keys, [(TX, s) for s in order])
-                self.assertEqual(m.tx_head, start)
-                self.assertEqual(m.closing, set(keys))
+                self.assertEqual(m.tx_head, (start+span) % n)
+                self.assertFalse(m.entries)
                 m.response(keys)
                 self.assertEqual(m.tx_head, (start+span) % n)
                 self.assertFalse(m.entries)
             m.fetch(42, 0x110000+16*(m.tx_head+1), descriptor(TX, 0x300080, 64))
             with self.assertRaisesRegex(Fault, '3'):
                 m.complete(42, 0x110000+16*(m.tx_head+1), done(TX))
-            self.assertFalse(m.closing)
+            self.assertEqual(list(m.entries), [(TX, m.tx_head+1)])
 
     def test_failed_tx_response(self):
         m = Checker(*rings())
@@ -93,8 +91,24 @@ class TestModel(unittest.TestCase):
         keys = m.complete(42, 0x110020, done(TX))
         with self.assertRaisesRegex(Fault, '5'):
             m.response(keys, False)
-        self.assertEqual(m.tx_head, 0)
-        self.assertEqual(m.closing, {(TX, i) for i in range(3)})
+        self.assertEqual(m.tx_head, 3)
+        self.assertFalse(m.entries)
+
+    def test_dd_prefix_and_late_response(self):
+        m = Checker(*rings())
+        tx = descriptor(TX, 0x300080, 64)
+        m.fetch(42, 0x110000, tx*4)
+        with self.assertRaisesRegex(Fault, '3'):
+            m.complete(42, 0x110010, done(TX) + bytes(16) + done(TX))
+        self.assertEqual(m.tx_head, 2)
+        self.assertEqual(list(m.entries), [(TX, 2), (TX, 3)])
+        m = Checker(*rings())
+        m.fetch(42, 0x100000, descriptor(RX, 0x200080, 0))
+        old = m.complete(42, 0x100000, done(RX))
+        m.fetch(42, 0x100000, descriptor(RX, 0x202083, 0))
+        m.response(old)
+        self.assertEqual(m.data(42, LIMIT+0x202083, 16, True, 16), 0x202083)
+        self.assertIsNone(m.data(42, LIMIT+0x202880, 16, True, 16))
 
     def test_bounds(self):
         with self.assertRaisesRegex(Fault, '1'):

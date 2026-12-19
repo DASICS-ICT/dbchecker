@@ -1,3 +1,65 @@
+// Drive both sides concurrently. Hold AWREADY low until WLAST and check
+// stalled payloads against the expected beat on every cycle.
+void streamWrite(const std::vector<Word>& words, unsigned valid, bool stall = false) {
+    const unsigned n = words.size();
+    unsigned in = 0, out = 0;
+    bool held = false;
+    expectAW = expectW = true;
+    for (unsigned t=0; out<n; ++t) {
+        CHECK(t < 2000);
+        U(wvalid) = in<n;
+        U(wlast) = in+1==n;
+        U(wstrb) = 65535;
+        if (in<n) std::copy(words[in].begin(),words[in].end(),&U(wdata)[0]);
+        M(wready) = !stall || (t%11 > 4);
+        eval();
+        if (U(wvalid) && U(wready)) ++in;
+        CHECK(!held || M(wvalid));
+        held = M(wvalid) && !M(wready);
+        if (M(wvalid)) {
+            CHECK(M(awvalid) && M(awaddr)==(U(awaddr)&MASK));
+            CHECK(M(wlast)==(out+1==n) && M(wstrb)==(out<valid ? 65535 : 0));
+            Word expected = out<valid ? words[out] : Word{};
+            CHECK(std::equal(expected.begin(),expected.end(),&M(wdata)[0]));
+            if (!out && n>4) CHECK(in<n);
+            if (M(wready)) ++out;
+        } else if (!stall) CHECK(!out);
+        tick();
+    }
+    U(wvalid) = M(wready) = 0;
+    CHECK(in==n);
+    expectW = false;
+    forward({});
+}
+
+void streamRead(const std::vector<Word>& raw, const std::vector<Word>& expected) {
+    const unsigned n=raw.size();
+    unsigned in=0, out=0;
+    bool held=false, throttled=false;
+    CHECK(n==expected.size());
+    for (unsigned t=0; out<n; ++t) {
+        CHECK(t<2000);
+        U(rready) = t>10 && t%7!=0;
+        M(rvalid) = in<n;
+        M(rlast) = in+1==n;
+        M(rid) = U(arid); M(rresp) = 0;
+        if (in<n) std::copy(raw[in].begin(),raw[in].end(),&M(rdata)[0]);
+        eval();
+        if (M(rvalid) && !M(rready)) throttled=true;
+        if (M(rvalid) && M(rready)) ++in;
+        CHECK(!held || U(rvalid));
+        held = U(rvalid) && !U(rready);
+        if (U(rvalid)) {
+            CHECK(U(rid)==U(arid) && U(rresp)==0 && U(rlast)==(out+1==n));
+            CHECK(std::equal(expected[out].begin(),expected[out].end(),&U(rdata)[0]));
+            if (U(rready)) ++out;
+        }
+        tick();
+    }
+    U(rready)=M(rvalid)=0;
+    CHECK(in==n && (n<8 || throttled));
+}
+
 // Independent checks on the observable ordering of the AXI channels.
 void tests() {
 #ifdef PMD_ABI
@@ -59,12 +121,8 @@ void tests() {
     CHECK(reg(0x104) == RX);
     sendWrite(RP, {}, false);
     fetch(RX, desc(BASE), desc(RP));
-    for (int i = 0; i < 4; ++i) {
-        Word word{unsigned(i),2,3,4};
-        if (i == 0) aw(RP, 4, 4);
-        w(word, 65535, i == 3);
-    }
-    forward({{0,2,3,4},{1,2,3,4},{2,2,3,4},{3,2,3,4}});
+    aw(RP, 4, 4);
+    streamWrite({{0,2,3,4},{1,2,3,4},{2,2,3,4},{3,2,3,4}},4);
     tick(10); memoryB(); b();
     sendWrite(RX, rxdd);
     sendWrite(RP, {}, false);
@@ -85,8 +143,7 @@ void tests() {
     sendWrite(RX, rxdd);
     fetch(TX, desc(TBASE,64), desc(TP,64));
     ar(TP, 4, 4); memoryAR();
-    for (int i = 0; i < 4; ++i) memoryR({1,2,3,4}, i == 3);
-    for (int i = 0; i < 4; ++i) r({1,2,3,4}, i == 3);
+    streamRead(std::vector<Word>(4,{1,2,3,4}),std::vector<Word>(4,{1,2,3,4}));
     ar(TP + 63, 0, 2); r({}, false, 2); r({}, true, 2);
     ar(TP, 4, 1, 23); r({}, true, 2);
     sendWrite(TP, {}, false);
@@ -95,25 +152,23 @@ void tests() {
     CHECK(reg(24) == 10 && reg(4) == 1);
     std::cout << "PASS tagged DMA, source, direction, bounds and RLAST\n";
 
-    // The interval includes only strobed bytes. Exercise unaligned, sparse
-    // writes at both ends and reads that cross the 16-byte beat boundary.
+    // Sparse strobes cannot rescue an out-of-range AW envelope.
     config(); start();
     fetch(RX, desc(BASE+3), desc(RP+3));
-    sendWrite(RP, {}, true, 4, 0x4008);
+    sendWrite(RP, {}, false, 4, 0x4008);
     sendWrite(RP, {}, false, 4, 0x4004);
-    sendWrite(RP+2048, {}, true, 4, 0x5);
+    sendWrite(RP+2048, {}, false, 4, 0x5);
     sendWrite(RP+2048, {}, false, 4, 0x9);
     sendWrite(RP+5, {}, true, 3, 0xa0);
-    sendWrite(RP, {}, false, 4, 0);
-    CHECK(reg(24) == 3);
+    sendWrite(RP+16, {}, true, 4, 0);
+    CHECK(reg(24) == 4);
     fetch(TX, desc(TBASE+7,12), desc(TP+7,12));
     ar(TP+7,3,2); memoryAR();
     Word ones{~0u,~0u,~0u,~0u};
     memoryR(ones,false); memoryR(ones);
     r(laneWord(ones,0x80),false); r(laneWord(ones,0xff00));
     ar(TP+7,3,3); memoryAR();
-    memoryR(ones,false); memoryR(ones,false); memoryR(ones);
-    r(laneWord(ones,0x80),false); r(laneWord(ones,0xff00),false); r(laneWord(ones,0x0007));
+    streamRead({ones,ones,ones}, {laneWord(ones,0x80),laneWord(ones,0xff00),laneWord(ones,7)});
     ar(TP,4,2); memoryAR();
     memoryR(ones,false); memoryR(ones);
     r(laneWord(ones,0xff80),false); r(laneWord(ones,0x0007));
@@ -124,15 +179,15 @@ void tests() {
     fetch(TX, desc(pbase,1500), desc(ptp,1500));
     for (auto [off, beats] : std::array<std::pair<u64,int>,4>{{{0,32},{512,32},{1024,24},{1408,6}}}) {
         ar(ptp + off, 4, beats); memoryAR();
-        for (int i = 0; i < beats; ++i) memoryR(ones, i + 1 == beats);
-        for (int i = 0; i < beats; ++i)
-            r(off == 1408 && i == 5 ? laneWord(ones, 0x0fff) : ones, i + 1 == beats);
+        std::vector<Word> expected(beats,ones);
+        if (off==1408) expected.back()=laneWord(ones,0x0fff);
+        streamRead(std::vector<Word>(beats,ones),expected);
     }
     ar(ptp + 1408, 4, 7);
     for (int i = 0; i < 7; ++i) r({}, i == 6, 2);
     ar(ptp + 1500, 2, 1); r({}, true, 2);
-    CHECK(reg(24) == 7 && reg(4) == 1);
-    std::cout << "PASS sparse WSTRB and beat-expanded TX read masking\n";
+    CHECK(reg(24) == 8 && reg(4) == 1);
+    std::cout << "PASS RX AW envelope, sparse WSTRB and beat-expanded TX read masking\n";
 
     // Cycles from the accepted input to first output valid, excluding
     // channel stalls. Occupancy must not add grant latency.
@@ -190,9 +245,8 @@ void tests() {
     M(wready) = 1; tick();
     CHECK(M(wlast) && M(wstrb) == 0xff00 && M(wdata)[2] == 3);
     tick(); M(wready) = 0; expectW = false;
-    ar(RX); tick(10);  // CLOSING must wait for B without holding BREADY low.
-    memoryB(); expectAR = true; b(); memoryAR();
-    memoryR(desc(BASE+4096)); r(desc(RP+4096));
+    fetch(RX,desc(BASE+4096),desc(RP+4096));
+    memoryB(); b();
     sendWrite(RP, {}, false); sendWrite(RP+4096, {});
     std::cout << "PASS split descriptors, W strobes, delayed B and reuse\n";
 
@@ -248,16 +302,129 @@ void tests() {
     }
     config(); start();
     ar(RX, 4, 32); memoryAR();
-    for (int i = 0; i < 32; ++i) memoryR(desc(BASE+2048*i),i==31);
-    for (int i = 0; i < 32; ++i) r(desc(RP+(TAG+2048)*i),i==31);
+    std::vector<Word> rawBatch, taggedBatch;
+    for (int i=0; i<32; ++i) {
+        rawBatch.push_back(desc(BASE+2048*i));
+        taggedBatch.push_back(desc(RP+(TAG+2048)*i));
+    }
+    streamRead(rawBatch,taggedBatch);
     sendWrite(RP, {});
+    aw(RP,4,32);
+    streamWrite(rawBatch,32,true); memoryB(); b();
     aw(RX,4,32);
-    for (int i = 0; i < 32; ++i) w(rxdd,65535,i==31);
-    forward(std::vector<Word>(32,rxdd)); memoryB(); b();
+    streamWrite(std::vector<Word>(32,rxdd),32); memoryB(); b();
     sendWrite(RP, {}, false);
     sendWrite(RP+31*(TAG+2048), {}, false);
     CHECK(reg(24) == 2);
     std::cout << "PASS prefix commit and 32-slot completion\n";
+
+    // Two notifications with different spans, both responses delayed.
+    config(64); start();
+    for (unsigned i=0; i<41; ++i) fetch(TX+16*i,desc(TBASE,64),desc(TP+i*TAG,64));
+    aw(TX+31*16); w(txdd); forward({txdd});
+    aw(TX+39*16); w(txdd); forward({txdd});
+    for (unsigned i=0; i<40; ++i) { ar(TP+i*TAG); r({},true,2); }
+    ar(TP+40*TAG); memoryAR(); memoryR({}); r({});
+    memoryB(); b(); memoryB(); b();
+    sendWrite(TX+40*16,txdd);
+    CHECK(reg(24)==40 && reg(4)==1);
+    std::cout << "PASS TX 32+8 notifications before either B, next head survives both responses\n";
+
+    // Force the first valid slot to reach memory before the invalid one.
+    // A bad suffix cannot assert any write enable or undo the first DD.
+    for (bool tx : {false,true}) {
+        config(); start();
+        auto base=tx ? TX : RX;
+        auto dd=tx ? txdd : rxdd;
+        for (unsigned i=0; i<3; ++i)
+            fetch(base+16*i, desc(BASE,tx?64:0), desc(BASE+TAG*(1+i+512*tx),tx?64:0));
+        aw(base,4,3);
+        w(dd,65535,false);
+        expectAW=expectW=true;
+        WAIT(M(awvalid) && M(wvalid));
+        CHECK(M(awaddr)==base && M(awlen)==2 && M(wstrb)==65535 && !M(wlast));
+        CHECK(std::equal(dd.begin(),dd.end(),&M(wdata)[0]));
+        M(awready)=M(wready)=1; tick();
+        M(awready)=M(wready)=0; expectAW=false;
+        w({9,8,0,0},65535,false); w(dd);
+        for (int i=0;i<2;++i) {
+            WAIT(M(wvalid)); tick(4);
+            CHECK(M(wvalid) && M(wstrb)==0 && M(wlast)==i);
+            for (int lane=0;lane<4;++lane) CHECK(M(wdata)[lane]==0);
+            M(wready)=1; tick(); M(wready)=0;
+        }
+        expectW=false; memoryB(); b(2); fault(3);
+        CHECK(reg(0x20)&64);
+        clear();
+    }
+    config(); start();
+    fetch(RX,desc(BASE),desc(RP));
+    aw(RX,3,2); w({},0xfe,false); w(rxdd,0xff00); b(2); fault(4);
+    CHECK(!(reg(0x20)&64));
+    std::cout << "PASS committed DD prefix, zero-strobe suffix, invalid first split DD suppressed\n";
+
+    for (unsigned i : {30u,31u,62u,63u}) {
+        config(); start();
+        fetch(RX+i*16,desc(BASE),desc(RP+i*TAG));
+        ar(RX+31*16,4,32);
+        if (i==31 || i==62) {
+            for (unsigned k=0; k<32; ++k) r({},k==31,2);
+            fault(3); CHECK(reg(12)==65535);
+        } else {
+            memoryAR();
+            std::vector<Word> tagged;
+            for (unsigned k=31;k<=62;++k) tagged.push_back(desc(RP+k*TAG));
+            streamRead(std::vector<Word>(32,desc(BASE)),tagged);
+            CHECK(reg(4)==1);
+        }
+    }
+    std::cout << "PASS 32-slot occupancy window across adjacent groups\n";
+
+    // AW admission does not depend on W arriving. Exercise a full-rate
+    // packet and then the maximum AXI beat count on a narrow transfer.
+    config(); start();
+    fetch(RX,desc(BASE),desc(RP));
+    aw(RP,4,32); expectAW=true;
+    WAIT(M(awvalid)); CHECK(!M(wvalid));
+    streamWrite(rawBatch,32); memoryB(); b();
+    aw(RP,0,256); expectAW=true; WAIT(M(awvalid));
+    M(awready)=1; tick(); M(awready)=0; expectAW=false;
+    expectW=true; M(wready)=1;
+    for (unsigned i=0; i<256; ++i) {
+        w({i,0,0,0},1u<<(i%16),i==255);
+        if (i) CHECK(M(wvalid) && M(wstrb)==(1u<<((i-1)%16)) && !M(wlast));
+    }
+    tick(); CHECK(M(wvalid) && M(wlast) && M(wstrb)==0x8000);
+    tick(); M(wready)=0; expectW=false;
+    memoryB(); b();
+    aw(RP+2040,4,2); w({},0xff00,false); w({},0); b(2);
+    CHECK(reg(24)==1 && reg(4)==1);
+    std::cout << "PASS AW before W, RX 32 full beats without bubbles, 256 narrow beats, masked overrun denied\n";
+
+    config(); start();
+    fetch(RX,desc(BASE),desc(RP));
+    w({7,8,9,10}); mmio(0,2); CHECK(reg(4)==2);
+    aw(RP); forward({{7,8,9,10}}); CHECK(reg(4)==2);
+    memoryB(); CHECK(reg(4)==2); b(); tick(2); CHECK(reg(4)==3);
+    mmio(0,4);
+    config(); w({}); mmio(0,0x41420001,2); CHECK(reg(4)==0);
+    aw(BASE); b(2); CHECK(reg(0x20)==0x41420080);
+    std::cout << "PASS checked STOP with partial write and Native entry blocked while busy\n";
+
+    config(); start();
+    fetch(TX,desc(TBASE,64),desc(TP,64));
+    ar(TP,4,33);
+    for (int i=0;i<33;++i) r({},i==32,2);
+    fetch(RX,desc(BASE),desc(RP));
+    aw(RP,4,33);
+    for (int i=0;i<33;++i) w({},65535,i==32);
+    b(2); CHECK(reg(24)==2 && reg(4)==1);
+    // RX and TX descriptor activity must not serialize unrelated TX reads.
+    aw(RX); ar(TP); memoryAR(); memoryR({}); r({});
+    w(rxdd); forward({rxdd}); memoryB(); b();
+    ar(TP,4,2); memoryAR(); memoryR({},false,2); memoryR({});
+    r({},false,2); r({},true,2); fault(5); clear();
+    std::cout << "PASS oversized data bursts denied, TX concurrent with RX DD, data RRESP fault\n";
 
     auto lastSlotLatency = [&]() {
         ar(TX+511*16); memoryAR(); memoryR(desc(0x400000+511*2048,64));
@@ -282,12 +449,13 @@ void tests() {
         for (int chunk = 0; chunk < 512; chunk += 32) {
             ar((tx ? TX : RX) + chunk*16,4,32);
             memoryAR();
-            for (int j = 0; j < 32; ++j)
-                memoryR(desc(base + 2048*(chunk+j),len), j == 31);
+            std::vector<Word> raw, tagged;
             for (int j = 0; j < 32; ++j) {
                 u64 slot = chunk+j, tag = tx*512 + slot + 1;
-                r(desc(tag*TAG + base + 2048*slot, len),j == 31);
+                raw.push_back(desc(base + 2048*slot,len));
+                tagged.push_back(desc(tag*TAG + base + 2048*slot,len));
             }
+            streamRead(raw,tagged);
         }
     }
     for (unsigned slot = 0; slot < 512; ++slot) {
@@ -315,10 +483,10 @@ void tests() {
     config(); start();
     fetch(TX, desc(TBASE,64), desc(TP,64));
     ar(TP); memoryAR();
-    aw(TX); w(txdd); tick(8);
-    memoryR({1,2,3,4}); tick(8);
-    CHECK(!M(awvalid) && !M(wvalid));
-    r({1,2,3,4}); forward({txdd}); memoryB(); b();
+    ar(RX+16); memoryAR(); // ring AR while the earlier data read is in flight
+    sendWrite(TX,txdd);
+    memoryR({1,2,3,4}); memoryR(desc(BASE));
+    tick(8); r({1,2,3,4}); r(desc(RP+TAG));
     ar(TP); r({}, true, 2);
     fetch(TX+16, desc(TBASE,64), desc(TP+TAG,64));
     fetch(TX+32, desc(TBASE,64), desc(TP+2*TAG,64));
@@ -331,7 +499,7 @@ void tests() {
     CHECK(reg(24) == 2);
     fetch(RX, desc(BASE), desc(RP));
     ar(RX); r({}, true, 2); fault(3);
-    std::cout << "PASS TX read drain, simultaneous DD priority, active-slot refetch\n";
+    std::cout << "PASS same-ID ring AR and TX DD before data RLAST, simultaneous DD priority, active-slot refetch\n";
 
     // No fixed RS interval. Issue DD only at the actual end, including
     // a span crossing the physical end of a non-512-slot TX ring.
@@ -347,9 +515,8 @@ void tests() {
             }
             unsigned end=(head+span-1)%depth;
             ar(TP+head*TAG); memoryAR();
-            aw(TX+16*end); w(txdd); tick(16);
+            aw(TX+16*end); w(txdd); forward({txdd});
             memoryR({}); tick(8); r({});
-            forward({txdd});
             ar(TP+head*TAG); r({},true,2);
             memoryB(); b();
             for (unsigned j=0; j<span; ++j) {
@@ -361,8 +528,7 @@ void tests() {
     }
     config(64); start();
     for (unsigned j=0; j<4; ++j) fetch(TX+16*j,desc(TBASE,64),desc(TP+j*TAG,64));
-    aw(TX+32,4,2); w(txdd,65535,false); w(txdd);
-    forward({txdd,txdd}); memoryB(); b();
+    aw(TX+32,4,2); streamWrite({txdd,txdd},2); memoryB(); b();
     for (unsigned j=0; j<4; ++j) { ar(TP+j*TAG); r({},true,2); }
     sendWrite(TX+48,txdd,false); fault(3);
     config(); start(); fetch(TX,desc(TBASE,64),desc(TP,64));
@@ -394,11 +560,11 @@ void tests() {
     fetch(TX+32,desc(TBASE,64),desc(TP+2*TAG,64));
     for (unsigned i=0; i<8; ++i) { ar(TP+TAG+16*(i%4)); memoryAR(); }
     sendWrite(TX,txdd); // Another mapping of the very same buffer.
-    aw(TX+32); w(txdd); tick(16);
+    aw(TX+32); w(txdd); forward({txdd});
     for (unsigned i=0; i<8; ++i) {
         memoryR({i,1,2,3}); tick(4); r({i,1,2,3});
     }
-    forward({txdd}); memoryB(); b();
+    memoryB(); b();
     ar(TP+TAG); r({},true,2);
     fetch(RX,desc(BASE),desc(RP));
     for (unsigned i=0; i<8; ++i) {
@@ -414,7 +580,7 @@ void tests() {
     forward({rxdd}); memoryB(); b();
     sendWrite(RP,{},false);
     CHECK(reg(24)==2);
-    std::cout << "PASS eight reads and eight writes outstanding, per-slot DD drain\n";
+    std::cout << "PASS eight reads and eight writes outstanding, RX data B fence\n";
 
     config(); start();
     fetch(TX,desc(TBASE,64),desc(TP,64));
@@ -454,10 +620,8 @@ void tests() {
     config(); start(); fetch(RX,desc(BASE),desc(RP));
     aw(RX); w(rxdd); forward({rxdd}); memoryB(2); b(2); fault(5);
     sendWrite(RP,{},false); fault(5); CHECK(reg(24) == 0); clear();
-    config(); start(); ar(RX,4,2); memoryAR(); memoryR({},true);
-    r({},false,2); r({},true,2); fault(5);
     config(); start(); ar(RX,4,1,1,0); r({},true,2); fault(4);
-    config(); start(); aw(RX,4,2); w(rxdd); b(2); fault(4);
+    config(); start(); aw(RX,4,2); w(rxdd,65535,false); w(rxdd); b(2); fault(3);
     std::cout << "PASS fault codes, first error, malformed and downstream responses\n";
 
     config(); start();

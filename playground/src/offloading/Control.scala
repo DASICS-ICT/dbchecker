@@ -11,10 +11,21 @@ class Control extends Module {
   val fault = IO(Input(new Fault))
   val denied = IO(Input(UInt(2.W)))
   val idle = IO(Input(Bool()))
+  val busy = IO(Output(Bool()))
   val running = IO(Output(Bool()))
   val failed = IO(Output(Bool()))
   val clear = IO(Output(Bool()))
   val status = IO(Output(UInt(3.W)))
+
+  // Lab build only. CMD=1 always starts the full checker. A separate
+  // privileged START is accepted only with a quiescent interface in IDLE.
+  val direct = IO(Output(Bool()))
+  val activity = IO(Input(UInt(7.W)))
+  val selected = RegInit(false.B)
+  val bypass = RegInit(false.B)
+  val seen = RegInit(0.U(7.W))
+  direct := bypass
+  seen := seen | activity
 
   val sIdle :: sRun :: sDrain :: sHalted :: sFault :: sBusy :: Nil = Enum(6)
   val state = RegInit(sIdle)
@@ -23,6 +34,7 @@ class Control extends Module {
   val regs = RegInit(0.U.asTypeOf(Vec(2, new RingConfig)))
   rings := regs
   running := state === sRun
+  busy := state === sBusy
   // STOP must not re-enable pending lookups while draining a fault.
   failed := error.code.orR
   status := state
@@ -81,6 +93,10 @@ class Control extends Module {
                       error.address(31, 0), error.address(63, 32), count).zipWithIndex) {
     when(ra(11, 0) === (4 + 4*i).U) { rd := v; readable := true.B }
   }
+  when(ra(11, 0) === 0x20.U) {
+    rd := Cat("h414200".U(24.W), seen, bypass)
+    readable := true.B
+  }
   when(bus.ar.fire) {
     rValid := true.B
     val ok = mapped(ra) && readable
@@ -91,17 +107,20 @@ class Control extends Module {
   count := Mux(sum(32), "hffffffff".U, sum(31, 0))
   when(issue) {
     val cmd = addr(11, 0) === 0.U
-    val start = w.data === 1.U && state === sIdle
+    val nativeStart = w.data === "h41420001".U
+    val start = (w.data === 1.U || nativeStart) && state === sIdle && idle
     val stop = w.data === 2.U && (state === sRun || state === sFault)
     val resetCmd = w.data === 4.U && state === sHalted
     val ok = mapped(addr) && w.strb.andR && (writable || (cmd && (start || stop || resetCmd)))
     bValid := true.B
     bResp := Mux(ok, 0.U, 2.U)
     when(ok && cmd) {
-      when(start) { state := sBusy }
+      when(start) { state := sBusy; selected := nativeStart }
       when(stop) { state := sDrain }
       when(resetCmd) {
         state := sIdle
+        selected := false.B
+        seen := 0.U
         regs := 0.U.asTypeOf(regs)
         error := 0.U.asTypeOf(error)
         count := 0.U
@@ -115,13 +134,15 @@ class Control extends Module {
     when(a.valid && b.valid && (a.enabled || b.enabled) &&
       (!both || (a.device === b.device && a.kind =/= b.kind && !a.overlaps(b.base, b.end)))) {
       state := sRun
+      bypass := selected
+      seen := 0.U
     }.otherwise {
       state := sFault
       val bad = Mux(!a.valid, 0.U, Mux(!b.valid, 1.U, 65535.U))
       error.record(1.U, Mux(!a.valid, a.base, Mux(!b.valid, b.base, 0.U)), bad)
     }
   }
-  when(state === sDrain && idle) { state := sHalted }
+  when(state === sDrain && idle) { state := sHalted; bypass := false.B }
   when(fault.code =/= 0.U && (state === sRun || state === sDrain)) {
     state := sFault
     when(error.code === 0.U) { error := fault }
