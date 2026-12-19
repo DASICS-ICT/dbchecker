@@ -80,36 +80,18 @@ class RingAccess(req: Request, qs: Vec[RingConfig], write: Boolean) {
   val slot = RegNext(((req.addr - q.base) >> 4)(8, 0))
   val first = Cat(tx, slot)
   val count = RegNext(((end - req.addr) >> 4)(5, 0))
-  // At most 32 consecutive descriptors, touching at most two groups.
-  def occupied(active: UInt): Bool = {
-    val groups = active.asTypeOf(Vec(32, UInt(32.W)))
-    val g = first(9, 5)
-    val window = Cat(groups(g + 1.U), groups(g))
-    val slots = ((1.U(33.W) << count) - 1.U)(31, 0)
-    (window & (slots << first(4, 0))).orR
-  }
 }
 
-/** The first TX DD can free an arbitrary circular interval. Consecutive
-  * DDs in the same burst start at the head advanced by the preceding DD.
-  */
-class Completion(ring: RingAccess, head: UInt, slot: UInt) {
-  val last = ring.slot + ring.count - 1.U
-  val maxSlot = (ring.q.size(13, 4) - 1.U)(8, 0)
-  val next = Mux(slot === maxSlot, 0.U, slot + 1.U)
-  val first = Mux(ring.tx, head, slot)
-  private def overlaps(lo: UInt, hi: UInt): Bool =
-    Mux(first > last, lo <= last || hi >= first, lo <= last && hi >= first)
-  def contains(row: UInt): Bool =
-    row(9) === ring.tx && overlaps(row(8, 0), row(8, 0))
-  def intersects(read: RingAccess): Bool =
-    read.tx === ring.tx && overlaps(read.slot, read.slot + read.count - 1.U)
+/** A single contiguous, possibly wrapped prefix of published descriptors. */
+class Window extends Bundle {
+  val head = UInt(9.W)
+  val tail = UInt(9.W)
+  val used = UInt(10.W)
 
-  private def through(end: UInt): UInt = ((1.U(513.W) << (end +& 1.U)) - 1.U)(511, 0)
-  val fromHead = (Fill(512, 1.U(1.W)) << head)(511, 0)
-  val txMask = Mux(head > slot, (fromHead & through(maxSlot)) | through(slot),
-    fromHead & through(slot))
-  val mask = Mux(ring.tx, Cat(txMask, 0.U(512.W)), UIntToOH(slot, 512).pad(1024))
+  def contains(slot: UInt): Bool = used.orR && Mux(head < tail,
+    slot >= head && slot < tail, slot >= head || slot < tail)
+
+  def span(last: UInt, mask: UInt): UInt = ((last - head) & mask) +& 1.U
 }
 
 object Descriptor {

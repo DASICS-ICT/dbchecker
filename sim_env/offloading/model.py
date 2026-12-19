@@ -56,6 +56,8 @@ class Checker:
         self.entries = {}
         self.denied = 0
         self.tx_head = 0
+        self.rx_head = 0
+        self.next_fetch = {RX: 0, TX: 0}
 
     def slots(self, source, addr, size):
         for q in self.rings.values():
@@ -67,7 +69,7 @@ class Checker:
 
     def fetch(self, source, addr, data):
         q, keys = self.slots(source, addr, len(data))
-        if any(key in self.entries for key in keys):
+        if keys[0][1] != self.next_fetch[q.kind] or any(key in self.entries for key in keys):
             raise Fault(3)
         result = bytearray(data)
         for i, key in enumerate(keys):
@@ -81,6 +83,7 @@ class Checker:
             if any(r.base < base + size and base < r.end for r in self.rings.values()):
                 raise Fault(6)
             self.entries[key] = Grant(base, size, q.kind == TX, q.kind == RX)
+            self.next_fetch[q.kind] = (key[1]+1) % (q.size//16)
             result[pos+6:pos+8] = pack('<H', index(*key))
         return bytes(result)
 
@@ -140,6 +143,8 @@ class Checker:
             _, status, tail = unpack('<QII', data[i*16:i*16+16])
             if not (status if q.kind == RX else tail) & 1:
                 raise Fault(3)
+            if q.kind == RX and key[1] != self.rx_head:
+                raise Fault(3)
             covered = [key]
             if q.kind == TX:
                 count = q.size // 16
@@ -154,6 +159,8 @@ class Checker:
             committed.extend(covered)
             if q.kind == TX:
                 self.tx_head = (key[1] + 1) % count
+            else:
+                self.rx_head = (key[1] + 1) % (q.size//16)
         return committed
 
     def response(self, keys, ok=True):
@@ -179,11 +186,10 @@ def vectors(stream):
     rng = Random(82599)
     m = Checker(*rings())
     for turn in range(2):
-        for tx_slot, rx_slot in enumerate(rng.sample(range(512), 512)):
+        for slot, buffer in enumerate(rng.sample(range(512), 512)):
             for q in rings():
-                slot = tx_slot if q.kind == TX else rx_slot
                 address = q.base + 16 * slot
-                base = 0x200080 + q.kind * 0x800000 + 4096 * slot + turn * 0x2000000
+                base = 0x200080 + q.kind * 0x800000 + 4096 * buffer + turn * 0x2000000
                 length = q.capacity or rng.randint(64, 1514)
                 data = descriptor(q.kind, base, length)
                 encoded = m.fetch(q.source, address, data)

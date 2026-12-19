@@ -29,14 +29,21 @@ class WriteOutput extends Bundle {
   */
 class WritePath(top: Offloading) {
   import top.{ctrl, table, upstream, downstream}
-  val capture :: bounds :: decode :: slots :: check :: lookup :: decide :: send :: reject :: Nil = Enum(9)
+  val capture :: bounds :: decode :: slots :: check :: lookup :: decide :: send :: verify :: commit :: reject :: Nil = Enum(11)
   val state = RegInit(capture)
   val req = Reg(new Request)
   val ring = new RingAccess(req, ctrl.rings, write = true)
-  val txHead = RegInit(0.U(9.W))
+  val rxWindow = table.windows(0)
+  val txWindow = table.windows(1)
   val slot = Reg(UInt(9.W))
-  val completion = new Completion(ring, txHead, Mux(state === check, ring.slot, slot))
-  when(ctrl.clear) { txHead := 0.U }
+  val readCount = Wire(UInt(4.W))
+  val readDone = Wire(Bool())
+  val snapshot = RegInit(0.U(4.W))
+  val frozen = RegInit(0.U(10.W))
+  val slotMask = RegNext((table.depth(1) - 1.U)(8, 0))
+  val ddCount = Reg(UInt(10.W))
+  val ddError = Reg(UInt(3.W))
+  val slotLast = Reg(Bool())
   val fault = WireDefault(0.U.asTypeOf(new Fault))
   val deny = WireDefault(false.B)
   val rxPending = RegInit(0.U(4.W))
@@ -56,20 +63,26 @@ class WritePath(top: Offloading) {
   // W may precede AW. A single skid beat suffices with AXI backpressure.
   val words = Module(new Queue(new CapturedWrite, 1, pipe = true))
   val data = words.io.deq
-  words.io.enq.valid := upstream.w.valid && !ctrl.busy
+  // Only packet streaming may exploit same-cycle dequeue. A descriptor
+  // uses registered space, including while waiting for AW classification.
+  val packet = state === send && !ring.hit && !wDone
+  val canBuffer = !ctrl.busy && (packet || (!data.valid && state =/= verify && state =/= commit))
+  words.io.enq.valid := upstream.w.valid && canBuffer
   words.io.enq.bits.beat := upstream.w.bits
   words.io.enq.bits.running := ctrl.running
-  upstream.w.ready := words.io.enq.ready && !ctrl.busy
+  upstream.w.ready := canBuffer && words.io.enq.ready
   upstream.aw.ready := state === capture && !ctrl.busy
-  // While decoding an untagged AW, interlock only its own ring.
-  val header = Mux(upstream.aw.fire, upstream.aw.bits.addr, req.a.addr)
-  val decoding = upstream.aw.fire || state === bounds || state === decode || state === slots
-  val candidate = ctrl.rings.map(q => q.enabled && q.base <= header && header < q.end)
-  def classifying(tx: Bool): Bool = decoding && ctrl.rings.indices.map { i =>
-    candidate(i) && ctrl.rings(i).tx === tx
-  }.reduce(_ || _)
-  val ddPending = ring.hit && (state === check || (state === send && !wDone && !poison))
+  // Reserve the read boundary before computing the TX prefix. Once
+  // identified, an RX DD must never wait for TX data traffic to finish.
+  val decoding = (upstream.aw.fire && !upstream.aw.bits.addr(63, 48).orR) ||
+    ((state === bounds || state === decode || state === slots) && !req.index.orR)
+  val ddPending = ring.hit && !wDone && (state === send || state === verify || state === commit)
+  def blocksRead(index: UInt): Bool = decoding || (ring.hit && ring.tx &&
+    (state === check || (ddPending && txWindow.span(index, slotMask) <= frozen)))
 
+  when(snapshot.orR && readDone) { snapshot := snapshot - 1.U }
+  val firstSpan = txWindow.span(ring.slot, slotMask)
+  val span = firstSpan + (ring.count - 1.U)
   when(upstream.aw.fire) {
     req.a := upstream.aw.bits
     req.source := top.source(upstream.aw.bits.id)
@@ -101,9 +114,14 @@ class WritePath(top: Offloading) {
         state := reject
       }.elsewhen(sameId && record.ready) {
         when(ring.hit) {
-          // Preserve RX packet-before-descriptor order across addresses.
-          when(ring.tx || !rxPending.orR) { state := send }
-        }.elsewhen(!ring.burst || !req.tagged(rx, true) || !table.active(req.row)) {
+          // Only one active write before the B queue. Take the snapshot
+          // exactly once, before any W beat of this AW can commit.
+          when(ring.tx) {
+            snapshot := readCount - readDone
+            frozen := Mux(firstSpan > txWindow.used, 0.U, Mux(span > txWindow.used, txWindow.used, span))
+            state := send
+          }.elsewhen(!rxPending.orR) { state := send }
+        }.elsewhen(!ring.burst || !req.tagged(rx, true) || !rxWindow.contains(req.row(8, 0))) {
           deny := true.B
           state := reject
         }.otherwise {
@@ -121,7 +139,7 @@ class WritePath(top: Offloading) {
   when(state === lookup) { state := decide }
   when(state === decide) {
     when(top.stopping) { state := reject }
-      .elsewhen(!table.active(req.row) || !access.permitsWrite(req.addr, ring.end)) {
+      .elsewhen(!rxWindow.contains(req.row(8, 0)) || !access.permitsWrite(req.addr, ring.end)) {
         deny := true.B
         state := reject
       }.otherwise {
@@ -136,22 +154,29 @@ class WritePath(top: Offloading) {
   val lanes = req.lanes(offset, cursor === 0.U)
   val assembled = partial | (beat.data & FillInterleaved(8, lanes))
   val endSlot = (offset +& req.bytes) === 16.U
-  val hasDD = Mux(ring.tx, assembled(96), assembled(64))
-  val badRx = !ring.tx && (!assembled(65) || assembled(111, 96) > 2048.U)
-  val missing = Mux(ring.tx, (completion.txMask & ~table.active(1023, 512)).orR,
-    !table.active(Cat(false.B, slot)))
-  val code = Mux(incomplete || beat.strb =/= lanes, 4.U,
-    Mux(!hasDD || missing, 3.U, Mux(badRx, 2.U, 0.U)))
-  val bad = poison || top.stopping || code.orR
-
+  // Validate registered W data. Register the verdict and prefix length
+  // before issuing a write or updating either end of the window.
+  val count = txWindow.span(slot, slotMask)
+  val hasDD = Mux(ring.tx, partial(96), partial(64))
+  val badRx = !ring.tx && (!partial(65) || partial(111, 96) > 2048.U)
+  val missing = Mux(ring.tx, count > frozen || !txWindow.contains(slot),
+    !rxWindow.used.orR || slot =/= rxWindow.head)
+  when(state === verify) {
+    ddCount := count
+    ddError := Mux(incomplete, 4.U, Mux(!hasDD || missing, 3.U, Mux(badRx, 2.U, 0.U)))
+    state := commit
+  }
+  val bad = poison || top.stopping || ddError.orR
   // After a valid prefix AW is irrevocable. Complete its original length
   // with all byte enables disabled from the first invalid slot onward.
   val output = Module(new Queue(new WriteOutput, 1, pipe = true))
   val put = output.io.enq
   val sending = state === send && !wDone
-  val emit = !ring.hit || (endSlot && (started || !bad))
-  data.ready := (state === reject && !wDone) || (sending && (!emit || put.ready))
-  put.valid := sending && data.valid && emit
+  val out = output.io.deq
+  val drained = Mux(ring.tx, !snapshot.orR, !rxPending.orR)
+  val release = state === commit && !out.valid && (bad || drained)
+  data.ready := (state === reject && !wDone) || (sending && (ring.hit || put.ready))
+  put.valid := (packet && data.valid) || (release && (started || !bad))
   put.bits.size := req.a.size
   put.bits.split := ring.hit && req.a.size =/= 4.U
   put.bits.beat := beat
@@ -163,41 +188,54 @@ class WritePath(top: Offloading) {
   }).asUInt
   put.bits.beat.strb := beat.strb & lanes & inRange
   when(ring.hit) {
-    put.bits.beat.data := Mux(bad, 0.U, assembled)
+    put.bits.beat.data := Mux(bad, 0.U, partial)
     put.bits.beat.strb := Mux(bad, 0.U, "hffff".U)
+    put.bits.beat.last := slotLast
   }
-  table.retire := 0.U
   when(data.fire) {
     assert(beat.last === (cursor === req.a.len), "bridge WLAST contract")
     cursor := cursor + 1.U
     offset := offset + req.bytes
     when(endSlot) { line := line + 1.U }
-    when(beat.last) { wDone := true.B }
     when(sending && ring.hit) {
-      partial := Mux(endSlot, 0.U, assembled)
-      incomplete := !endSlot && (incomplete || beat.strb =/= lanes)
+      partial := assembled
+      incomplete := incomplete || beat.strb =/= lanes
       when(endSlot) {
-        slot := slot + 1.U
-        when(bad) {
-          poison := true.B
-          when(!poison && !top.stopping) { fault.record(code, req.addr, ring.group, slot) }
-          when(!started) { state := reject }
-        }.otherwise {
-          assert(put.fire)
-          started := true.B
-          table.retire := completion.mask
-          when(ring.tx) { txHead := completion.next }
-        }
+        slotLast := beat.last
+        state := verify
       }
-    }
+    }.elsewhen(beat.last) { wDone := true.B }
   }
 
+  table.retire(0) := 0.U
+  table.retire(1) := 0.U
+  when(release) {
+    state := send
+    partial := 0.U
+    incomplete := false.B
+    wDone := slotLast
+    slot := slot + 1.U
+    when(bad) {
+      poison := true.B
+      when(!poison && !top.stopping) { fault.record(ddError, req.addr, ring.group, slot) }
+      when(!started) { state := reject }
+    }.otherwise {
+      assert(put.fire && drained)
+      started := true.B
+      when(ring.tx) {
+        assert(ddCount <= frozen)
+        table.retire(1) := ddCount
+        frozen := frozen - ddCount
+      }.otherwise { table.retire(0) := 1.U }
+    }
+  }
+  when(ddPending && ring.tx) { assert(snapshot <= readCount && readCount <= 8.U) }
+
   // Neither AWVALID nor WVALID depends on the other channel's READY.
-  downstream.aw.valid := state === send && (!ring.hit || started) && !awSent
+  downstream.aw.valid := (started || (state === send && !ring.hit)) && !awSent
   downstream.aw.bits := req.a
   downstream.aw.bits.addr := req.addr
   when(downstream.aw.fire) { awSent := true.B }
-  val out = output.io.deq
   val slice = RegInit(0.U(4.W))
   val width = (1.U(5.W) << out.bits.size)(4, 0)
   val endSlice = !out.bits.split || (slice +& width) === 16.U
@@ -223,6 +261,7 @@ class WritePath(top: Offloading) {
   when(record.fire) {
     when(!local) { runningId := req.a.id }
     state := capture
+    started := false.B
     wDone := false.B
   }
   val b = downstream.b

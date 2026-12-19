@@ -44,6 +44,8 @@ void clippedWrite(u64 address, u64 base, unsigned size, unsigned beats, unsigned
 // stalled payloads against the expected beat on every cycle.
 void streamWrite(const std::vector<Word>& words, unsigned valid, bool stall = false) {
     const unsigned n = words.size();
+    const bool ring = U(awaddr) >= RX && U(awaddr) < TX+8192;
+    unsigned prior = 0;
     unsigned in = 0, out = 0;
     bool held = false;
     expectAW = expectW = true;
@@ -64,8 +66,12 @@ void streamWrite(const std::vector<Word>& words, unsigned valid, bool stall = fa
             Word expected = out<valid ? words[out] : Word{};
             CHECK(std::equal(expected.begin(),expected.end(),&M(wdata)[0]));
             if (!out && n>4) CHECK(in<n);
-            if (M(wready)) ++out;
-        } else if (!stall) CHECK(!out);
+            if (M(wready)) {
+                if (!stall && out) CHECK(t-prior==(ring ? 4 : 1));
+                prior=t;
+                ++out;
+            }
+        } else if (!stall && !ring) CHECK(!out);
         tick();
     }
     U(wvalid) = M(wready) = 0;
@@ -123,19 +129,19 @@ void tests() {
     ar(TP); memoryAR(); memoryR({3,4,5,6}); r({3,4,5,6});
     sendWrite(TX, txdd);
     CHECK(reg(24) == 0);
-    // Normal reuse needs neither a port stop nor a control-plane write.
-    fetch(TX, desc(TBASE,64), desc(TP,64));
+    // Both rings advance without control-plane intervention.
+    fetch(TX+16, desc(TBASE,64), desc(TP+TAG,64));
     for (unsigned i = 0; i < 4; ++i) {
-        auto delta = i * 4096;
-        fetch(RX, desc(BASE + delta), desc(RP + delta));
-        sendWrite(RP + delta, {i,0,0,0});
-        sendWrite(RX, rxdd);
-        sendWrite(RP + delta, {}, false);
-        ar(TP); memoryAR(); memoryR({i,1,2,3}); r({i,1,2,3});
+        u64 addr=RX+16*(i+1), ptr=RP+TAG*(i+1)+i*4096;
+        fetch(addr, desc(BASE+i*4096), desc(ptr));
+        sendWrite(ptr, {i,0,0,0});
+        sendWrite(addr, rxdd);
+        sendWrite(ptr, {}, false);
+        ar(TP+TAG); memoryAR(); memoryR({i,1,2,3}); r({i,1,2,3});
     }
     CHECK(reg(OFF_DENIED) == 4 && reg(OFF_STATE) == OFF_RUN);
     // Port shutdown also clears unused descriptors that never receive DD.
-    fetch(RX, desc(BASE), desc(RP));
+    fetch(RX+80, desc(BASE), desc(RP+5*TAG));
     CHECK(offloading_halt(&io) == 0);
     sendWrite(RP, {}, false);
     ar(TP); r({}, true, 2);
@@ -198,26 +204,29 @@ void tests() {
     // partially covered beat. Exercise every alignment and beat width.
     config(); start();
     for (unsigned delta=0; delta<16; ++delta) {
-        fetch(RX,desc(BASE+delta),desc(RP+delta));
+        const u64 ptr=RP+TAG*delta;
+        fetch(RX+16*delta,desc(BASE+delta),desc(ptr+delta));
         for (unsigned size=0; size<=4; ++size) {
             unsigned count=64>>size;
-            clippedWrite(RP-17,RP+delta,size,count);
-            clippedWrite(RP+2021,RP+delta,size,count,0xa5c3);
+            clippedWrite(ptr-17,ptr+delta,size,count);
+            clippedWrite(ptr+2021,ptr+delta,size,count,0xa5c3);
         }
-        sendWrite(RX,rxdd);
+        sendWrite(RX+16*delta,rxdd);
     }
     // A buffer spanning two pages is still one grant.
-    fetch(RX,desc(BASE+3000),desc(RP+3000));
-    clippedWrite(RP+3904,RP+3000,4,4);
-    clippedWrite(RP+3984,RP+3000,4,8);
-    sendWrite(RX,rxdd);
-    fetch(RX, desc(BASE+3), desc(RP+3));
-    for (unsigned strobe : {0x4008,0x4004,0x0007}) clippedWrite(RP,RP+3,4,1,strobe);
-    for (unsigned strobe : {0x5,0x9}) clippedWrite(RP+2048,RP+3,4,1,strobe);
-    sendWrite(RP+5, {}, true, 3, 0xa0);
-    sendWrite(RP+16, {}, true, 4, 0);
-    sendWrite(RP+2, {}, false, 0, 4);
-    sendWrite(RP+2051, {}, false, 0, 8);
+    u64 ptr=RP+16*TAG;
+    fetch(RX+16*16,desc(BASE+3000),desc(ptr+3000));
+    clippedWrite(ptr+3904,ptr+3000,4,4);
+    clippedWrite(ptr+3984,ptr+3000,4,8);
+    sendWrite(RX+16*16,rxdd);
+    ptr+=TAG;
+    fetch(RX+17*16, desc(BASE+3), desc(ptr+3));
+    for (unsigned strobe : {0x4008,0x4004,0x0007}) clippedWrite(ptr,ptr+3,4,1,strobe);
+    for (unsigned strobe : {0x5,0x9}) clippedWrite(ptr+2048,ptr+3,4,1,strobe);
+    sendWrite(ptr+5, {}, true, 3, 0xa0);
+    sendWrite(ptr+16, {}, true, 4, 0);
+    sendWrite(ptr+2, {}, false, 0, 4);
+    sendWrite(ptr+2051, {}, false, 0, 8);
     CHECK(reg(24)==2 && reg(4)==1);
     std::cout << "PASS RX WSTRB permissions, 16 offsets x 5 widths x 2 edges, sparse masks and split pages\n";
     fetch(TX, desc(TBASE+7,12), desc(TP+7,12));
@@ -233,8 +242,8 @@ void tests() {
     ar(TP+7,3,4); r({},false,2); r({},false,2); r({},false,2); r({},true,2);
     ar(TP-16,4,1); r({},true,2);
     sendWrite(TX, txdd);
-    u64 pbase = 0x107339a80ull, ptp = 513 * TAG + pbase;
-    fetch(TX, desc(pbase,1500), desc(ptp,1500));
+    u64 pbase = 0x107339a80ull, ptp = 514 * TAG + pbase;
+    fetch(TX+16, desc(pbase,1500), desc(ptp,1500));
     for (auto [off, beats] : std::array<std::pair<u64,int>,4>{{{0,32},{512,32},{1024,24},{1408,6}}}) {
         ar(ptp + off, 4, beats); memoryAR();
         std::vector<Word> expected(beats,ones);
@@ -273,6 +282,11 @@ void tests() {
         config(n, true, true, 1); start();
         u64 rr = RX + (1ull << 32) + 16*(n-1);
         u64 p = BASE + n*TAG;
+        for (int i=0; i<n-1; ++i) {
+            auto address=RX+(1ull<<32)+16*i;
+            fetch(address,desc(BASE),desc(RP+TAG*i));
+            sendWrite(address,rxdd);
+        }
         fetch(rr, desc(BASE), desc(p));
         sendWrite(p, {});
         sendWrite(p+TAG, {}, false);
@@ -288,7 +302,7 @@ void tests() {
     ar(RX, 4, 1, 17); r({}, true, 2); fault(4);
     std::cout << "PASS ring depth, high IOVA, swapped groups and faults\n";
 
-    config(); start();
+    config(64); start();
     ar(RX, 3, 2); memoryAR();
     memoryR(desc(BASE), false);
     tick(3); CHECK(!U(rvalid));
@@ -303,8 +317,14 @@ void tests() {
     M(wready) = 1; tick();
     CHECK(M(wlast) && M(wstrb) == 0xff00 && M(wdata)[2] == 3);
     tick(); M(wready) = 0; expectW = false;
+    for (unsigned i=1;i<64;++i) fetch(RX+i*16,desc(BASE),desc(RP+i*TAG));
+    for (unsigned i : {1u,32u}) {
+        unsigned n = i==1 ? 31 : 32;
+        aw(RX+i*16,4,n);
+        streamWrite(std::vector<Word>(n,rxdd),n,true);
+    }
     fetch(RX,desc(BASE+4096),desc(RP+4096));
-    memoryB(); b();
+    for (int i=0;i<3;++i) { memoryB(); b(); }
     sendWrite(RP, {}, false); sendWrite(RP+4096, {});
     std::cout << "PASS split descriptors, W strobes, delayed B and reuse\n";
 
@@ -376,6 +396,59 @@ void tests() {
     CHECK(reg(24) == 2);
     std::cout << "PASS prefix commit and 32-slot completion\n";
 
+    // Align descriptor R and DD W at the input so both commit together.
+    for (bool tx : {false,true}) {
+        config(64); start();
+        unsigned n=tx ? 32 : 1;
+        u64 base=tx ? TX : RX, ptr=tx ? TP : RP;
+        Word raw=desc(BASE,tx ? 64 : 0), dd=tx ? txdd : rxdd;
+        for (unsigned i=0;i<n;++i)
+            fetch(base+16*i,raw,desc(BASE+TAG*(1+512*tx+i),tx?64:0));
+        ar(base+16*n); memoryAR();
+        aw(base+16*(n-1)); tick(5);
+        std::copy(dd.begin(),dd.end(),&U(wdata)[0]);
+        U(wstrb)=65535; U(wlast)=U(wvalid)=1;
+        CHECK(U(wready) && M(rready));
+        memoryR(raw); U(wvalid)=0;
+        tick(2);
+        CHECK((dut.debug_if_ctrl[0] & (1u<<24)) && (dut.debug_if_ctrl[1] & (1u<<14)));
+        expectAW=expectW=true;
+        r(desc(BASE+TAG*(1+512*tx+n),tx?64:0));
+        forward({dd}); memoryB(); b();
+        if (tx) {
+            ar(513*TAG+BASE); r({},true,2);
+            ar((513+n)*TAG+BASE); memoryAR(); memoryR({}); r({});
+        } else {
+            sendWrite(ptr,{},false); sendWrite(ptr+TAG,{});
+        }
+        sendWrite(base+16*n,dd);
+        CHECK(reg(4)==1 && reg(24)==1);
+    }
+    std::cout << "PASS concurrent publish and DD commit on both rings\n";
+
+    // A stalled AR is irrevocable. Later reads outside the frozen prefix
+    // may issue but do not extend the snapshot. No DD while R is stalled.
+    config(64); start();
+    for (unsigned i=0;i<3;++i) fetch(TX+16*i,desc(TBASE,64),desc(TP+i*TAG,64));
+    ar(TP); expectAR=true; WAIT(M(arvalid));
+    aw(TX,4,2); w(txdd,65535,false); tick(10);
+    memoryAR();
+    ar(TP+2*TAG); memoryAR();
+    memoryR({1,2,3,4}); tick(6); r({1,2,3,4});
+    expectAW=expectW=true;
+    WAIT(M(wvalid)); CHECK(!M(wlast) && M(wstrb)==65535);
+    ar(TP+TAG); tick(12); // second DD is still waiting for W
+    w(txdd);
+    tick(6);
+    CHECK(!U(wready) && !U(awready));
+    M(wready)=1; eval(); CHECK(!U(wready) && !(dut.debug_if_ctrl[0] & (1u<<24)));
+    tick(); M(wready)=0;
+    CHECK(!M(wvalid) && (dut.debug_if_ctrl[0] & (1u<<24)));
+    forward({txdd}); memoryB(); b();
+    memoryR({5,6,7,8}); r({5,6,7,8}); r({},true,2);
+    CHECK(reg(4)==1 && reg(24)==1);
+    std::cout << "PASS blocked AR, multi-slot freeze, newer reads and registered WREADY\n";
+
     // Two notifications with different spans, both responses delayed.
     config(64); start();
     for (unsigned i=0; i<41; ++i) fetch(TX+16*i,desc(TBASE,64),desc(TP+i*TAG,64));
@@ -421,13 +494,13 @@ void tests() {
     CHECK(!(reg(0x20)&64));
     std::cout << "PASS committed DD prefix, zero-strobe suffix, invalid first split DD suppressed\n";
 
-    for (unsigned i : {30u,31u,62u,63u}) {
-        config(); start();
-        fetch(RX+i*16,desc(BASE),desc(RP+i*TAG));
+    for (unsigned used : {30u,31u,32u,63u}) {
+        config(64); start();
+        for (unsigned i=0;i<used;++i) fetch(RX+i*16,desc(BASE),desc(RP+i*TAG));
         ar(RX+31*16,4,32);
-        if (i==31 || i==62) {
+        if (used!=31) {
             for (unsigned k=0; k<32; ++k) r({},k==31,2);
-            fault(3); CHECK(reg(12)==65535);
+            fault(3); CHECK(reg(12)==31);
         } else {
             memoryAR();
             std::vector<Word> tagged;
@@ -436,7 +509,7 @@ void tests() {
             CHECK(reg(4)==1);
         }
     }
-    std::cout << "PASS 32-slot occupancy window across adjacent groups\n";
+    std::cout << "PASS contiguous ring fetch, duplicate and skipped slot faults\n";
 
     // AW admission does not depend on W arriving. Exercise a full-rate
     // packet and then the maximum AXI beat count on a narrow transfer.
@@ -485,20 +558,21 @@ void tests() {
     r({},false,2); r({},true,2); fault(5); clear();
     std::cout << "PASS oversized data bursts denied, TX concurrent with RX DD, data RRESP fault\n";
 
-    auto lastSlotLatency = [&]() {
-        ar(TX+511*16); memoryAR(); memoryR(desc(0x400000+511*2048,64));
+    auto slotLatency = [&](unsigned slot) {
+        ar(TX+slot*16); memoryAR(); memoryR(desc(0x400000+slot*2048,64));
         auto begin = cycles;
         WAIT(U(rvalid));
         auto delay = cycles - begin;
-        r(desc(1024*TAG+0x400000+511*2048,64));
+        r(desc((513+slot)*TAG+0x400000+slot*2048,64));
         return delay;
     };
     config(); start();
-    CHECK(lastSlotLatency() == first);
-    sendWrite(TX+511*16,txdd,false); fault(3); // active end, inactive prefix
+    CHECK(slotLatency(0) == first);
+    sendWrite(TX+511*16,txdd,false); fault(3); // beyond tail
     config(); start();
     fetch(RX,desc(BASE),desc(RP));
-    CHECK(lastSlotLatency() == first);
+    fetch(TX,desc(TBASE,64),desc(TP,64));
+    CHECK(slotLatency(1) == first);
 
     // Fill every physical row independently of the driver's one-empty-slot policy.
     config(); start();
@@ -527,7 +601,7 @@ void tests() {
     // The previous DD released all 512 TX rows. Restore 511 of them.
     for (unsigned slot=0; slot<511; ++slot)
         fetch(TX+16*slot, desc(TBASE,64), desc(TP+slot*TAG,64));
-    auto full = lastSlotLatency();
+    auto full = slotLatency(511);
     CHECK(full == first);
     u64 shared = 0x400000+511*2048;
     ar(1024*TAG+shared); memoryAR(); memoryR({}); r({});
@@ -542,10 +616,12 @@ void tests() {
     config(); start();
     fetch(TX, desc(TBASE,64), desc(TP,64));
     ar(TP); memoryAR();
-    ar(RX+16); memoryAR(); // ring AR while the earlier data read is in flight
-    sendWrite(TX,txdd);
+    ar(RX); memoryAR(); // ring AR while the earlier data read is in flight
+    aw(TX); w(txdd);
     memoryR({1,2,3,4}); memoryR(desc(BASE));
-    tick(8); r({1,2,3,4}); r(desc(RP+TAG));
+    tick(8); r({1,2,3,4});
+    expectAW=expectW=true;
+    r(desc(RP)); forward({txdd}); memoryB(); b();
     ar(TP); r({}, true, 2);
     fetch(TX+16, desc(TBASE,64), desc(TP+TAG,64));
     fetch(TX+32, desc(TBASE,64), desc(TP+2*TAG,64));
@@ -556,9 +632,8 @@ void tests() {
     expectAW = expectW = true;
     r({},true,2); forward({txdd}); memoryB(); b();
     CHECK(reg(24) == 2);
-    fetch(RX, desc(BASE), desc(RP));
     ar(RX); r({}, true, 2); fault(3);
-    std::cout << "PASS same-ID ring AR and TX DD before data RLAST, simultaneous DD priority, active-slot refetch\n";
+    std::cout << "PASS same-ID ring AR and TX DD after data RLAST, simultaneous DD priority, active-slot refetch\n";
 
     // No fixed RS interval. Issue DD only at the actual end, including
     // a span crossing the physical end of a non-512-slot TX ring.
@@ -574,8 +649,8 @@ void tests() {
             }
             unsigned end=(head+span-1)%depth;
             ar(TP+head*TAG); memoryAR();
-            aw(TX+16*end); w(txdd); forward({txdd});
-            memoryR({}); tick(8); r({});
+            aw(TX+16*end); w(txdd);
+            memoryR({}); tick(8); r({}); forward({txdd});
             ar(TP+head*TAG); r({},true,2);
             memoryB(); b();
             for (unsigned j=0; j<span; ++j) {
@@ -591,8 +666,7 @@ void tests() {
     for (unsigned j=0; j<4; ++j) { ar(TP+j*TAG); r({},true,2); }
     sendWrite(TX+48,txdd,false); fault(3);
     config(); start(); fetch(TX,desc(TBASE,64),desc(TP,64));
-    fetch(TX+32,desc(TBASE,64),desc(TP+2*TAG,64));
-    sendWrite(TX+32,txdd,false); fault(3);
+    ar(TX+32); r({},true,2); fault(3); CHECK(reg(12)==65538);
     config(); start(); fetch(TX,desc(TBASE,64),desc(TP,64));
     fetch(TX+16,desc(TBASE,64),desc(TP+TAG,64));
     aw(TX+16); w(txdd); forward({txdd}); memoryB(2); b(2); fault(5);
@@ -618,12 +692,12 @@ void tests() {
     fetch(TX+16,desc(TBASE,64),desc(TP+TAG,64));
     fetch(TX+32,desc(TBASE,64),desc(TP+2*TAG,64));
     for (unsigned i=0; i<8; ++i) { ar(TP+TAG+16*(i%4)); memoryAR(); }
-    sendWrite(TX,txdd); // Another mapping of the very same buffer.
-    aw(TX+32); w(txdd); forward({txdd});
+    w(txdd); aw(TX); tick(16); // Full snapshot, W before AW.
     for (unsigned i=0; i<8; ++i) {
         memoryR({i,1,2,3}); tick(4); r({i,1,2,3});
     }
-    memoryB(); b();
+    forward({txdd}); memoryB(); b();
+    sendWrite(TX+32,txdd);
     ar(TP+TAG); r({},true,2);
     fetch(RX,desc(BASE),desc(RP));
     for (unsigned i=0; i<8; ++i) {

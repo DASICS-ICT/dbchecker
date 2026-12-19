@@ -35,8 +35,10 @@ class TestModel(unittest.TestCase):
         with self.assertRaisesRegex(Fault, '3'):
             m.fetch(42, 0x100000, descriptor(RX, 0x210000, 0))
         m.response(m.complete(42, 0x100000, done(RX)))
-        m.fetch(42, 0x100000, desc)
-        self.assertEqual(m.data(42, LIMIT + 0x200080, 64, True), 0x200080)
+        with self.assertRaisesRegex(Fault, '3'):
+            m.fetch(42, 0x100000, desc)
+        m.fetch(42, 0x100010, desc)
+        self.assertEqual(m.data(42, 2*LIMIT + 0x200080, 64, True), 0x200080)
 
     def test_prefix_commit(self):
         m = Checker(*rings())
@@ -80,10 +82,12 @@ class TestModel(unittest.TestCase):
                 m.response(keys)
                 self.assertEqual(m.tx_head, (start+span) % n)
                 self.assertFalse(m.entries)
-            m.fetch(42, 0x110000+16*(m.tx_head+1), descriptor(TX, 0x300080, 64))
+            with self.assertRaisesRegex(Fault, '3'):
+                m.fetch(42, 0x110000+16*(m.tx_head+1), descriptor(TX, 0x300080, 64))
+            m.fetch(42, 0x110000+16*m.tx_head, descriptor(TX, 0x300080, 64))
             with self.assertRaisesRegex(Fault, '3'):
                 m.complete(42, 0x110000+16*(m.tx_head+1), done(TX))
-            self.assertEqual(list(m.entries), [(TX, m.tx_head+1)])
+            self.assertEqual(list(m.entries), [(TX, m.tx_head)])
 
     def test_failed_tx_response(self):
         m = Checker(*rings())
@@ -102,9 +106,14 @@ class TestModel(unittest.TestCase):
             m.complete(42, 0x110010, done(TX) + bytes(16) + done(TX))
         self.assertEqual(m.tx_head, 2)
         self.assertEqual(list(m.entries), [(TX, 2), (TX, 3)])
-        m = Checker(*rings())
-        m.fetch(42, 0x100000, descriptor(RX, 0x200080, 0))
+        m = Checker(*rings(64))
+        for i in range(64):
+            m.fetch(42, 0x100000+16*i, descriptor(RX, 0x200080, 0))
+        with self.assertRaisesRegex(Fault, '3'):
+            m.complete(42, 0x100010, done(RX))
         old = m.complete(42, 0x100000, done(RX))
+        for start,n in [(1,31),(32,32)]:
+            m.complete(42, 0x100000+16*start, done(RX)*n)
         m.fetch(42, 0x100000, descriptor(RX, 0x202083, 0))
         m.response(old)
         self.assertEqual(m.data(42, LIMIT+0x202083, 16, True, 16), 0x202083)
@@ -150,7 +159,7 @@ class TestModel(unittest.TestCase):
         self.assertIsNone(m.read_burst(42, tp + 1408, 7, 16, bytes(112)))
         self.assertIsNone(m.data(42, tp + 1500, 4, False, beat=4))
         m.response(m.complete(42, 0x110000, done(TX)))
-        tp2 = int.from_bytes(m.fetch(42, 0x110000, descriptor(TX, 0x300087, 12))[:8], 'little')
+        tp2 = int.from_bytes(m.fetch(42, 0x110010, descriptor(TX, 0x300087, 12))[:8], 'little')
         both = m.read_burst(42, tp2 - 7, 2, 16, bytes([0xff]) * 32)
         self.assertEqual(both, b'\x00' * 7 + b'\xff' * 12 + b'\x00' * 13)
         self.assertIsNone(m.data(42, tp2 - 23, 16, False, beat=16))

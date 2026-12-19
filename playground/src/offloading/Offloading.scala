@@ -39,8 +39,15 @@ class Offloading(port0: Int = 0, port1: Int = 1) extends Module {
   def source(id: UInt): UInt = Mux(id(4), port1.U(32.W), port0.U(32.W))
   val pendingFault = RegInit(0.U.asTypeOf(new Fault))
   val stopping = ctrl.failed || pendingFault.code.orR
+  for (b <- 0 until 2) {
+    val q = Mux(ctrl.rings(0).kind === (b+1).U, ctrl.rings(0), ctrl.rings(1))
+    table.depth(b) := RegNext(Mux(q.kind === (b+1).U, q.size(13, 4), 0.U), 0.U)
+  }
+  val retired = table.retire.map(_.orR).reduce(_ || _)
   val wr = new WritePath(this)
   val rd = new ReadPath(this)
+  wr.readCount := rd.inflight
+  wr.readDone := rd.pop
   ctrl.denied := RegNext(wr.deny +& rd.deny, 0.U(2.W))
   // Diagnostic image only. In native mode every AXI channel connects
   // directly, including all payload, ID, response and handshake signals.
@@ -85,10 +92,10 @@ class Offloading(port0: Int = 0, port1: Int = 1) extends Module {
   val tagR = in.ar.fire && in.ar.bits.addr(63,48).orR
   val tagW = in.aw.fire && in.aw.bits.addr(63,48).orR
   val busError = (in.r.fire && in.r.bits.resp.orR) || (in.b.fire && in.b.bits.resp.orR)
-  ctrl.activity := Cat(busError, table.retire.orR, tagW, tagR, table.publish.valid,
+  ctrl.activity := Cat(busError, retired, tagW, tagR, table.publish.valid,
     direct && out.aw.fire, direct && out.ar.fire)
   when(direct) {
-    assert(!table.publish.valid && !table.retire.orR && rd.idle && wr.idle)
+    assert(!table.publish.valid && !retired && rd.idle && wr.idle)
   }
   pendingFault := Mux(wr.fault.code.orR, wr.fault, rd.fault)
   ctrl.fault := pendingFault
@@ -96,6 +103,6 @@ class Offloading(port0: Int = 0, port1: Int = 1) extends Module {
   debug_if.flow := Cat(rd.req.a.addr, wr.req.a.addr)
   debug_if.ctrl := Cat(ctrl.status, ctrl.fault.code, table.publish.valid,
     table.publish.bits, rd.state, wr.state, rd.deny, wr.deny,
-    wr.ddPending, table.retire.orR, rd.inflight, wr.rxPending,
+    wr.ddPending, retired, rd.inflight, wr.rxPending,
     rd.req.source(7, 0), wr.req.source(7, 0))
 }

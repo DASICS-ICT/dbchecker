@@ -38,9 +38,11 @@ class ReadPath(top: Offloading) {
   val firstEnd = Reg(UInt(49.W))
   val lastStart = Reg(UInt(49.W))
   val row = RegNext(req.row)
-  val hit = table.active(row)
-  val pendingDD = wr.classifying(true.B) || (wr.ddPending && wr.completion.contains(row))
-  val blocked = wr.classifying(ring.tx) || (wr.ddPending && wr.completion.intersects(ring))
+  val tx = table.windows(1)
+  val hit = tx.contains(row(8, 0))
+  val pendingDD = wr.blocksRead(row(8, 0))
+  val window = table.windows(ring.tx)
+  val push = WireDefault(false.B)
   val queue = Mux(ctrl.rings(0).tx, ctrl.rings(0), ctrl.rings(1))
   val access = table.data(1)
   val q = table.lookup(1)
@@ -67,9 +69,9 @@ class ReadPath(top: Offloading) {
       fault.record(4.U, req.addr, ring.group, ring.slot)
       state := reject
     }.elsewhen(ring.hit) {
-      when(!blocked && room) {
-        when(ring.occupied(table.active)) {
-          fault.record(3.U, req.addr, ring.group)
+      when(room) {
+        when(ring.slot =/= window.tail || window.used +& ring.count > ring.q.size(13, 4)) {
+          fault.record(3.U, req.addr, ring.group, ring.slot)
           state := reject
         }.otherwise { state := issue }
       }
@@ -90,6 +92,8 @@ class ReadPath(top: Offloading) {
         state := reject
       }.elsewhen(pendingDD) { state := check }
       .otherwise {
+        // Reserve before ARVALID. An unaccepted AR is already irrevocable.
+        push := true.B
         runningId := req.a.id
         // Every beat intersects this contiguous mapping. Only the first
         // and last beat can have bytes outside it, even for narrow ARs.
@@ -207,7 +211,6 @@ class ReadPath(top: Offloading) {
   upstream.r.valid := result.valid || local || (descOut && d.valid && (!finalSlice || state === finish))
   upstream.r.bits := result.bits
   result.ready := upstream.r.ready
-  val push = context.io.enq.fire
   val pop = result.fire && result.bits.last
   when(push =/= pop) { inflight := Mux(push, inflight + 1.U, inflight - 1.U) }
   val reserve = descBeat && endSlot
