@@ -1,3 +1,45 @@
+// Check every outgoing WSTRB byte against the original byte addresses.
+// AW is held off until the last W, with periodic backpressure on W.
+void clippedWrite(u64 address, u64 base, unsigned size, unsigned beats, unsigned strobe=0xffff) {
+    const unsigned width=1u<<size;
+    const u64 start=address & ~(u64(width)-1);
+    CHECK(start+beats*width>base && address<base+2048);
+    auto mask=[&](unsigned i, bool clip) {
+        unsigned result=0;
+        for (u64 a=start+i*width; a<start+(i+1)*width; ++a)
+            if (a>=address && (!clip || (a>=base && a<base+2048)))
+                result |= strobe & (1u<<(a%16));
+        return result;
+    };
+    aw(address,size,beats);
+    expectAW=expectW=true;
+    unsigned in=0, out=0;
+    bool held=false;
+    for (unsigned t=0; out<beats; ++t) {
+        CHECK(t<2000);
+        U(wvalid)=in<beats;
+        U(wlast)=in+1==beats;
+        U(wstrb)=mask(in,false);
+        for (unsigned i=0;i<4;++i) U(wdata)[i]=0x12340000+4*in+i;
+        M(wready)=t%9>=4;
+        eval();
+        if (U(wvalid) && U(wready)) ++in;
+        CHECK(!held || M(wvalid));
+        held=M(wvalid) && !M(wready);
+        if (M(wvalid)) {
+            CHECK(M(awvalid) && M(awaddr)==(address&MASK));
+            CHECK(M(wlast)==(out+1==beats) && M(wstrb)==mask(out,true));
+            for (unsigned i=0;i<4;++i) CHECK(M(wdata)[i]==0x12340000+4*out+i);
+            if (M(wready)) ++out;
+        }
+        tick();
+    }
+    CHECK(in==beats);
+    U(wvalid)=M(wready)=0;
+    expectW=false;
+    forward({}); memoryB(); b();
+}
+
 // Drive both sides concurrently. Hold AWREADY low until WLAST and check
 // stalled payloads against the expected beat on every cycle.
 void streamWrite(const std::vector<Word>& words, unsigned valid, bool stall = false) {
@@ -152,16 +194,32 @@ void tests() {
     CHECK(reg(24) == 10 && reg(4) == 1);
     std::cout << "PASS tagged DMA, source, direction, bounds and RLAST\n";
 
-    // Sparse strobes cannot rescue an out-of-range AW envelope.
+    // The same burst can contain both wholly masked beats and a
+    // partially covered beat. Exercise every alignment and beat width.
     config(); start();
+    for (unsigned delta=0; delta<16; ++delta) {
+        fetch(RX,desc(BASE+delta),desc(RP+delta));
+        for (unsigned size=0; size<=4; ++size) {
+            unsigned count=64>>size;
+            clippedWrite(RP-17,RP+delta,size,count);
+            clippedWrite(RP+2021,RP+delta,size,count,0xa5c3);
+        }
+        sendWrite(RX,rxdd);
+    }
+    // A buffer spanning two pages is still one grant.
+    fetch(RX,desc(BASE+3000),desc(RP+3000));
+    clippedWrite(RP+3904,RP+3000,4,4);
+    clippedWrite(RP+3984,RP+3000,4,8);
+    sendWrite(RX,rxdd);
     fetch(RX, desc(BASE+3), desc(RP+3));
-    sendWrite(RP, {}, false, 4, 0x4008);
-    sendWrite(RP, {}, false, 4, 0x4004);
-    sendWrite(RP+2048, {}, false, 4, 0x5);
-    sendWrite(RP+2048, {}, false, 4, 0x9);
+    for (unsigned strobe : {0x4008,0x4004,0x0007}) clippedWrite(RP,RP+3,4,1,strobe);
+    for (unsigned strobe : {0x5,0x9}) clippedWrite(RP+2048,RP+3,4,1,strobe);
     sendWrite(RP+5, {}, true, 3, 0xa0);
     sendWrite(RP+16, {}, true, 4, 0);
-    CHECK(reg(24) == 4);
+    sendWrite(RP+2, {}, false, 0, 4);
+    sendWrite(RP+2051, {}, false, 0, 8);
+    CHECK(reg(24)==2 && reg(4)==1);
+    std::cout << "PASS RX WSTRB permissions, 16 offsets x 5 widths x 2 edges, sparse masks and split pages\n";
     fetch(TX, desc(TBASE+7,12), desc(TP+7,12));
     ar(TP+7,3,2); memoryAR();
     Word ones{~0u,~0u,~0u,~0u};
@@ -186,8 +244,8 @@ void tests() {
     ar(ptp + 1408, 4, 7);
     for (int i = 0; i < 7; ++i) r({}, i == 6, 2);
     ar(ptp + 1500, 2, 1); r({}, true, 2);
-    CHECK(reg(24) == 8 && reg(4) == 1);
-    std::cout << "PASS RX AW envelope, sparse WSTRB and beat-expanded TX read masking\n";
+    CHECK(reg(24) == 6 && reg(4) == 1);
+    std::cout << "PASS RX AW overlap, sparse WSTRB and beat-expanded TX read masking\n";
 
     // Cycles from the accepted input to first output valid, excluding
     // channel stalls. Occupancy must not add grant latency.
@@ -397,9 +455,10 @@ void tests() {
     tick(); CHECK(M(wvalid) && M(wlast) && M(wstrb)==0x8000);
     tick(); M(wready)=0; expectW=false;
     memoryB(); b();
-    aw(RP+2040,4,2); w({},0xff00,false); w({},0); b(2);
+    clippedWrite(RP+2040,RP,4,2);
+    aw(RP+2048,4,2); w({},0xff00,false); w({},0); b(2);
     CHECK(reg(24)==1 && reg(4)==1);
-    std::cout << "PASS AW before W, RX 32 full beats without bubbles, 256 narrow beats, masked overrun denied\n";
+    std::cout << "PASS AW before W, RX 32 full beats without bubbles, 256 narrow beats, disjoint write denied\n";
 
     config(); start();
     fetch(RX,desc(BASE),desc(RP));
@@ -592,10 +651,10 @@ void tests() {
     aw(RP+16,4,1,4); w({}); tick(16);
     U(awid)=3; memoryB(); expectAW=expectW=true; b();
     U(awid)=4; forward({{}}); memoryB(); b();
-    // A failed tail must prevent either downstream channel from escaping.
-    aw(RP+2032,4,2); w({},65535,false); tick(16); w({}); b(2);
+    clippedWrite(RP+2032,RP,4,2);
+    aw(RP+2048,4,2); w({},65535,false); tick(16); w({}); b(2);
     CHECK(reg(24)==1 && reg(4)==1);
-    std::cout << "PASS AXI ID fence and last-beat write denial\n";
+    std::cout << "PASS AXI ID fence, masked tail and disjoint write denial\n";
 
     config(); start();
     fetch(TX,desc(TBASE+3,40),desc(TP+3,40));

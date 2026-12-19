@@ -23,7 +23,8 @@ class WriteOutput extends Bundle {
   val size = UInt(3.W)
 }
 
-/** Check data writes once at AW. For ring writes the unit of validation,
+/** Admit overlapping RX writes at AW and clip byte enables on W.
+  * For ring writes the unit of validation,
   * retirement and forwarding is one complete 16-byte descriptor.
   */
 class WritePath(top: Offloading) {
@@ -111,13 +112,24 @@ class WritePath(top: Offloading) {
         }
       }
   }
+  // Every admitted INCR stays within one 4 KiB page. Saturate each
+  // boundary to that page before dropping the high address bits.
+  val access = table.data(0)
+  val line = Reg(UInt(8.W))
+  val lower = Reg(UInt(12.W))
+  val upper = Reg(UInt(12.W))
   when(state === lookup) { state := decide }
   when(state === decide) {
     when(top.stopping) { state := reject }
-      .elsewhen(!table.active(req.row) || !table.data(0).permitsWrite(req.addr, ring.end)) {
+      .elsewhen(!table.active(req.row) || !access.permitsWrite(req.addr, ring.end)) {
         deny := true.B
         state := reject
-      }.otherwise { state := send }
+      }.otherwise {
+        line := req.addr(11, 4)
+        lower := Mux(access.base <= req.addr, 0.U, access.base(11, 0))
+        upper := Mux(access.end >= ring.end, "hfff".U, (access.end - 1.U)(11, 0))
+        state := send
+      }
   }
 
   val beat = data.bits.beat
@@ -143,7 +155,13 @@ class WritePath(top: Offloading) {
   put.bits.size := req.a.size
   put.bits.split := ring.hit && req.a.size =/= 4.U
   put.bits.beat := beat
-  put.bits.beat.strb := beat.strb & lanes
+  // The request can include entirely masked beats on either side.
+  // Keep the original length and advance only when accepting a W beat.
+  val inRange = VecInit((0 until 16).map { i =>
+    val byte = Cat(line, i.U(4.W))
+    lower <= byte && byte <= upper
+  }).asUInt
+  put.bits.beat.strb := beat.strb & lanes & inRange
   when(ring.hit) {
     put.bits.beat.data := Mux(bad, 0.U, assembled)
     put.bits.beat.strb := Mux(bad, 0.U, "hffff".U)
@@ -153,6 +171,7 @@ class WritePath(top: Offloading) {
     assert(beat.last === (cursor === req.a.len), "bridge WLAST contract")
     cursor := cursor + 1.U
     offset := offset + req.bytes
+    when(endSlot) { line := line + 1.U }
     when(beat.last) { wDone := true.B }
     when(sending && ring.hit) {
       partial := Mux(endSlot, 0.U, assembled)

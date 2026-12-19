@@ -134,7 +134,7 @@ class Metadata extends Bundle {
   val write = Bool()
   val reserved = UInt(46.W)
   def end: UInt = base +& length
-  def permitsWrite(lo: UInt, hi: UInt): Bool = write && lo < hi && base <= lo && hi <= end
+  def permitsWrite(lo: UInt, hi: UInt): Bool = write && length.orR && lo < hi && base < hi && lo < end
   def permitsRead(addr: UInt, firstEnd: UInt, lastStart: UInt): Bool =
     read && length.orR && addr < end && firstEnd > base && lastStart < end
 }

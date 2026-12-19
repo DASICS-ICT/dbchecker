@@ -94,11 +94,25 @@ class Checker:
                 aligned = base & ~(beat - 1)
                 end = aligned + size
                 if (0 < size <= 512 and (base >> 12) == ((end - 1) >> 12)
-                        and (entry.base <= base and end <= entry.end if write else
+                        and (base < entry.end and end > entry.base if write else
                              base < entry.end and aligned + beat > entry.base and end - beat < entry.end)):
                     return base
         self.denied = min(0xffffffff, self.denied + 1)
         return None
+
+    def write_strobes(self, source, addr, beat, strobes):
+        start = self.data(source, addr, len(strobes) * beat, True, beat)
+        if start is None:
+            return None
+        entry = self.entries[RX, (addr >> 48) - 1]
+        masks = []
+        pos = start & ~(beat - 1)
+        for strobe in strobes:
+            lanes = sum(1 << (a % 16) for a in range(pos, pos + beat)
+                        if start <= a and entry.base <= a < entry.end)
+            masks.append(strobe & lanes)
+            pos += beat
+        return masks
 
     def read_burst(self, source, addr, beats, beat, memory):
         if beats <= 0 or len(memory) != beats * 16 or self.data(source, addr, beats * beat, False, beat) is None:

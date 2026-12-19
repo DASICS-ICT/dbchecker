@@ -108,7 +108,17 @@ class TestModel(unittest.TestCase):
         m.fetch(42, 0x100000, descriptor(RX, 0x202083, 0))
         m.response(old)
         self.assertEqual(m.data(42, LIMIT+0x202083, 16, True, 16), 0x202083)
-        self.assertIsNone(m.data(42, LIMIT+0x202880, 16, True, 16))
+        self.assertEqual(m.write_strobes(42, LIMIT+0x202880, 16, [65535, 65535]), [7, 0])
+
+    def test_clipped_writes(self):
+        m = Checker(*rings())
+        m.fetch(42, 0x100000, descriptor(RX, 0x200083, 0))
+        addr = LIMIT + 0x200080
+        self.assertEqual(m.write_strobes(42, addr-16, 16, [65535]*3), [0, 0xfff8, 65535])
+        self.assertEqual(m.write_strobes(42, addr+2048, 16, [9]), [1])
+        self.assertEqual(m.write_strobes(42, addr+1, 4, [7, 0xf0]), [0, 0xf0])
+        self.assertIsNone(m.write_strobes(42, addr+2051, 16, [65535]))
+        self.assertEqual(m.denied, 1)
 
     def test_bounds(self):
         with self.assertRaisesRegex(Fault, '1'):
@@ -123,6 +133,8 @@ class TestModel(unittest.TestCase):
                     self.assertEqual(p, a + (s + (1 if q.kind == RX else 513)) * LIMIT)
                 end = (q.capacity or 64) - 1
                 self.assertEqual(m.data(42, p+end, 1, q.kind == RX), a+end)
+                # The last RX slot ends at a 4 KiB boundary. Crossing
+                # pages is invalid even if the first byte is authorized.
                 self.assertIsNone(m.data(42, p+end, 2, q.kind == RX))
                 self.assertIsNone(m.data(43, p, 1, q.kind == RX))
             self.assertEqual(len(m.entries), 2*n)
