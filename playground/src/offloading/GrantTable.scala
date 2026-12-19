@@ -3,9 +3,7 @@ package offloading
 import chisel3._
 import chisel3.util._
 
-/** Both banks have a service port and an independent indexed DMA read port.
-  * Staged rows are invisible until the whole burst commits in a single cycle.
-  */
+/** One descriptor commits per clock. Only data lookups read the RAM. */
 class GrantTable extends Module {
   val clear = IO(Input(Bool()))
   val close = IO(Input(UInt(1024.W)))
@@ -14,121 +12,62 @@ class GrantTable extends Module {
   val closing = IO(Output(UInt(1024.W)))
   val lookup = IO(Input(Vec(2, Valid(UInt(9.W)))))
   val data = IO(Output(Vec(2, new Metadata)))
-
-  val begin = IO(Input(Bool()))
-  val first = IO(Input(UInt(10.W)))
-  val count = IO(Input(UInt(6.W)))
-  val stale = IO(Input(Bool()))
-  val abort = IO(Input(Bool()))
-  val ringConflict = IO(Input(Bool()))
-  val cursor = IO(Output(UInt(5.W)))
-  val word = IO(Input(UInt(128.W)))
-  val candidate = IO(Output(new Metadata))
-  val done = IO(Output(Bool()))
-  val error = IO(Output(UInt(3.W)))
+  val publish = IO(Input(Valid(UInt(10.W))))
+  val entry = IO(Input(new Metadata))
+  require(entry.getWidth == 128)
 
   val live = RegInit(0.U(1024.W))
   val draining = RegInit(0.U(1024.W))
-  // A cleared row's BRAM payload is inaccessible. The first use starts at generation 1.
-  val seen = RegInit(0.U(1024.W))
-  val staged = RegInit(0.U(1024.W))
-  val idle :: fetch :: decode :: compare :: reread :: write :: publish :: Nil = Enum(7)
-  val state = RegInit(idle)
-  val pos = RegInit(0.U(5.W))
-  // A checked burst cannot cross a ring boundary. The bank stays
-  // constant for all slots, independent of the slot adder carry.
-  val bank = first(9)
-  val slot = first(8, 0) + pos
-  val row = Cat(bank, slot)
-  val entry = Reg(new Metadata)
-  val validWord = RegNext(Descriptor.valid(word, bank))
-  val service = Wire(Vec(2, new Metadata))
-  val newRow = UIntToOH(row, 1024)
-
-  for (b <- 0 until 2) {
-    val mem = SyncReadMem(512, UInt(112.W))
-    val store = state === write && bank === b.U
-    service(b) := RegNext(mem.readWrite(slot, entry.asUInt,
-      (state === fetch || store) && bank === b.U, store)).asTypeOf(new Metadata)
-    data(b) := RegNext(mem.read(lookup(b).bits, lookup(b).valid)).asTypeOf(new Metadata)
-    when(store && lookup(b).valid && lookup(b).bits === slot) {
-      assert(!live(row)) // A concurrent lookup cannot consume an unpublished row.
-    }
-  }
-  val old = service(bank)
-  val same = RegNext(entry.base === old.base && entry.length === old.length)
-  val previouslySeen = RegNext(seen(row))
-  val existing = RegNext(live(row))
+  val row = publish.bits
+  val add = Mux(publish.valid, UIntToOH(row, 1024), 0.U)
   active := live
   closing := draining
-  cursor := pos
-  candidate := entry
-  done := false.B
-  error := 0.U
-  def advance(): Unit = {
-    when(pos +& 1.U === count) {
-      state := publish
-    }.otherwise {
-      pos := pos + 1.U
-      state := fetch
-    }
-  }
-  switch(state) {
-    is(idle) {
-      when(begin) {
-        pos := 0.U
-        staged := 0.U
-        state := fetch
-      }
-    }
-    is(fetch) {
-      entry.base := word(63, 0)
-      entry.length := Descriptor.length(word, bank)
-      state := decode
-    }
-    is(decode) {
-      when(!validWord) { error := 2.U }
-      state := compare
-    }
-    is(compare) {
-      when(existing) {
-        state := reread
-      }.elsewhen(ringConflict) {
-        error := 6.U
-      }.otherwise {
-        // Different slots may map the same bytes. ReadPath interlocks
-        // this slot with DD and retirement before the descriptor fetch.
-        entry.generation := Mux(previouslySeen, old.generation + 1.U, 1.U)
-        state := write
-      }
-    }
-    is(reread) {
-      when(!same) { error := 3.U }
-      advance()
-    }
-    is(write) {
-      staged := staged | newRow
-      advance()
-    }
-    is(publish) { done := true.B }
-  }
-  // Only one descriptor read can be in flight. A change to its active snapshot
-  // proves a DD has intervened. A newer grant cannot pass this one.
-  when(state =/= idle && stale) { error := 3.U }
-  when(error =/= 0.U || abort) { done := true.B }
-  when(done) { state := idle }
-  val commit = state === publish && !stale && !abort
-  val add = Mux(commit, staged, 0.U)
   live := (live & ~close) | add
   draining := (draining | close) & ~retire
-  seen := seen | add
   when(clear) {
     live := 0.U
     draining := 0.U
-    seen := 0.U
-    state := idle
+  }
+  for (b <- 0 until 2) {
+    val mem = SyncReadMem(512, UInt(128.W))
+    val store = publish.valid && row(9) === b.U
+    when(store) {
+      mem.write(row(8, 0), entry.asUInt)
+      assert(entry.read === row(9) && entry.write =/= row(9))
+      assert(!lookup(b).valid || lookup(b).bits =/= row(8, 0))
+    }
+    data(b) := RegNext(mem.read(lookup(b).bits, lookup(b).valid)).asTypeOf(new Metadata)
   }
   assert(!(live & draining).orR)
   assert(!(add & (live | draining | close)).orR)
   assert(!(retire & ~draining).orR)
+}
+
+/** Keep a row for each admitted data burst, including duplicates. Same-ID
+  * responses are ordered. A DD only waits for matching outstanding rows.
+  */
+class Outstanding {
+  val depth = 8
+  val rows = Reg(Vec(depth, UInt(10.W)))
+  val valid = RegInit(VecInit(Seq.fill(depth)(false.B)))
+  val put = RegInit(0.U(3.W))
+  val get = RegInit(0.U(3.W))
+  val push = WireDefault(false.B)
+  val pop = WireDefault(false.B)
+  val row = WireDefault(0.U(10.W))
+  val empty = !valid.asUInt.orR
+  val full = valid(put)
+  def intersects(r: RingAccess): Bool =
+    VecInit(rows.indices.map(i => valid(i) && r.contains(rows(i)))).asUInt.orR
+  when(push) {
+    assert(!full)
+    rows(put) := row
+    valid(put) := true.B
+    put := put + 1.U
+  }
+  when(pop) {
+    assert(valid(get))
+    valid(get) := false.B
+    get := get + 1.U
+  }
 }

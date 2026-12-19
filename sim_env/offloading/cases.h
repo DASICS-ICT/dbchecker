@@ -144,7 +144,7 @@ void tests() {
     ar(TX); memoryAR(); memoryR(desc(TBASE,64));
     t0 = cycles;
     WAIT(U(rvalid)); auto second = cycles - t0;
-    CHECK(first == second && first == 5);
+    CHECK(first == second && first == 3);
     r(desc(TP,64));
     ar(TP); t0 = cycles; expectAR = true;
     WAIT(M(arvalid)); auto read = cycles - t0;
@@ -199,7 +199,7 @@ void tests() {
     config(); start();
     ar(RX, 4, 2); memoryAR();
     memoryR(desc(BASE), false); memoryR(desc(TX));
-    r({},false,2); r({},true,2); fault(6);
+    r(desc(RP),false); r({},true,2); fault(6);
     CHECK(reg(12) == 1 && reg(16) == TX);
 
     // A pending write response guards its slot, not every alias of its bytes.
@@ -222,20 +222,34 @@ void tests() {
     for (unsigned n : {2u,8u,32u}) {
         config(); start();
         ar(RX,4,n); memoryAR();
-        for (unsigned j = 0; j < n; ++j)
-            memoryR(desc(BASE+1024*j),j+1 == n);
-        t0 = cycles;
-        WAIT(U(rvalid));
-        CHECK(cycles - t0 == 4*n + 1);
-        std::cout << "LATENCY batch=" << n << " cycles=" << cycles-t0 << std::endl;
-        for (unsigned j = 0; j < n; ++j)
-            r(desc(RP+(TAG+1024)*j),j+1 == n);
+        const auto startCycle = cycles;
+        U(rready) = 1;
+        unsigned received = 0;
+        for (unsigned t = 0; t < n+4; ++t) {
+            M(rvalid) = t < n;
+            M(rlast) = t+1 == n;
+            M(rid) = U(arid); M(rresp) = 0;
+            auto raw = desc(BASE+1024*t);
+            std::copy(raw.begin(),raw.end(),&M(rdata)[0]);
+            eval();
+            if (t < n) CHECK(M(rready));
+            CHECK(bool(U(rvalid)) == (t >= 4));
+            if (U(rvalid)) {
+                auto expected = desc(RP+(TAG+1024)*received);
+                CHECK(std::equal(expected.begin(),expected.end(),&U(rdata)[0]));
+                CHECK(U(rresp)==0 && U(rlast)==(received+1==n));
+                ++received;
+            }
+            tick();
+        }
+        U(rready) = 0;
+        CHECK(received == n && cycles - startCycle == n+4);
+        std::cout << "STREAM batch=" << n << " cycles=" << cycles-startCycle << std::endl;
     }
     config(); start();
     ar(RX, 4, 32); memoryAR();
     for (int i = 0; i < 32; ++i) memoryR(desc(BASE+2048*i),i==31);
     for (int i = 0; i < 32; ++i) r(desc(RP+(TAG+2048)*i),i==31);
-    fetch(RX, desc(BASE), desc(RP));
     sendWrite(RP, {});
     aw(RX,4,32);
     for (int i = 0; i < 32; ++i) w(rxdd,65535,i==31);
@@ -243,7 +257,7 @@ void tests() {
     sendWrite(RP, {}, false);
     sendWrite(RP+31*(TAG+2048), {}, false);
     CHECK(reg(24) == 2);
-    std::cout << "PASS all-or-nothing fetch and 32-slot completion\n";
+    std::cout << "PASS prefix commit and 32-slot completion\n";
 
     auto lastSlotLatency = [&]() {
         ar(TX+511*16); memoryAR(); memoryR(desc(0x400000+511*2048,64));
@@ -311,13 +325,75 @@ void tests() {
     r({},true,2); forward({txdd}); memoryB(); b();
     CHECK(reg(24) == 2);
     fetch(RX, desc(BASE), desc(RP));
-    ar(RX); memoryAR(); sendWrite(RX, rxdd);
-    memoryR(desc(BASE)); r({}, true, 2); fault(3);
-    std::cout << "PASS TX read drain, simultaneous DD priority, stale reread\n";
+    ar(RX); r({}, true, 2); fault(3);
+    std::cout << "PASS TX read drain, simultaneous DD priority, active-slot refetch\n";
+
+    // No RLAST yet. The first mapping already works, and an error on
+    // the second descriptor poisons the remainder without undoing it.
+    config(); start();
+    ar(RX,4,3); memoryAR();
+    memoryR(desc(BASE),false); r(desc(RP),false);
+    sendWrite(RP,{});
+    memoryR(desc(BASE+2048),false,2); memoryR(desc(BASE+4096));
+    r({},false,2); r({},true,2); fault(5);
+    CHECK(reg(12)==1);
+    sendWrite(RP,{},false); fault(5);
+    std::cout << "PASS early publication, late RRESP and poisoned suffix\n";
+
+    config(); start();
+    fetch(TX,desc(TBASE,64),desc(TP,64));
+    fetch(TX+16,desc(TBASE,64),desc(TP+TAG,64));
+    for (unsigned i=0; i<8; ++i) { ar(TP+16*(i%4)); memoryAR(); }
+    sendWrite(TX+16,txdd); // Another mapping of the very same buffer.
+    aw(TX); w(txdd); tick(16);
+    for (unsigned i=0; i<8; ++i) {
+        memoryR({i,1,2,3}); tick(4); r({i,1,2,3});
+    }
+    forward({txdd}); memoryB(); b();
+    ar(TP); r({},true,2);
+    fetch(RX,desc(BASE),desc(RP));
+    for (unsigned i=0; i<8; ++i) {
+        Word v{i,4,5,6};
+        aw(RP+16*i); w(v); forward({v});
+    }
+    aw(RX); w(rxdd); tick(16);
+    for (unsigned i=0; i<8; ++i) {
+        memoryB();
+        if (i==7) expectAW = expectW = true;
+        b();
+    }
+    forward({rxdd}); memoryB(); b();
+    sendWrite(RP,{},false);
+    CHECK(reg(24)==2);
+    std::cout << "PASS eight reads and eight writes outstanding, per-slot DD drain\n";
+
+    config(); start();
+    fetch(TX,desc(TBASE,64),desc(TP,64));
+    ar(TP); memoryAR(); ar(TP+16,4,1,6); tick(16);
+    U(arid)=7; memoryR({}); r({});
+    U(arid)=6; memoryAR(); memoryR({}); r({});
+    fetch(RX,desc(BASE),desc(RP));
+    aw(RP); w({}); forward({{}});
+    aw(RP+16,4,1,4); w({}); tick(16);
+    U(awid)=3; memoryB(); expectAW=expectW=true; b();
+    U(awid)=4; forward({{}}); memoryB(); b();
+    // A failed tail must prevent either downstream channel from escaping.
+    aw(RP+2032,4,2); w({},65535,false); tick(16); w({}); b(2);
+    CHECK(reg(24)==1 && reg(4)==1);
+    std::cout << "PASS AXI ID fence and last-beat write denial\n";
+
+    config(); start();
+    fetch(TX,desc(TBASE+3,40),desc(TP+3,40));
+    ar(TP,4,3); memoryAR();
+    const Word ones3{~0u,~0u,~0u,~0u};
+    memoryR(ones3,false); r(laneWord(ones3,0xfff8),false);
+    memoryR(ones3,false); r(ones3,false);
+    memoryR(ones3); r(laneWord(ones3,0x7ff));
+    std::cout << "PASS streaming data with masked first and last beats\n";
 
     config(); start();
     fetch(RX, desc(BASE), desc(RP));
-    ar(RX); memoryAR(); memoryR(desc(BASE+4096)); r({},true,2); fault(3);
+    ar(RX); r({},true,2); fault(3);
     config(); start(); sendWrite(RX,rxdd,false); fault(3);
     config(); start(); sendWrite(RX,rxdd,false,4,0xfffe); fault(4);
     config(); start(); ar(TX); memoryAR(); memoryR(desc(TBASE,1515)); r({},true,2); fault(2);

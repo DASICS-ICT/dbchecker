@@ -23,7 +23,8 @@ class Control extends Module {
   val regs = RegInit(0.U.asTypeOf(Vec(2, new RingConfig)))
   rings := regs
   running := state === sRun
-  failed := state === sFault
+  // STOP must not re-enable pending lookups while draining a fault.
+  failed := error.code.orR
   status := state
   clear := state === sBusy || (state === sDrain && idle)
 

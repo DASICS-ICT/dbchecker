@@ -13,6 +13,10 @@ class RingConfig extends Bundle {
 
   def enabled: Bool = kind =/= 0.U
   def tx: Bool = kind === 2.U
+  // The trusted ring configuration grants the device both descriptor
+  // fetches and completion writes. No other control region is mapped.
+  def readable: Bool = enabled
+  def writable: Bool = enabled
   def end: UInt = base +& size
   def overlaps(lo: UInt, hi: UInt): Bool = enabled && lo < end && base < hi
   def valid: Bool = !enabled || (
@@ -61,17 +65,17 @@ class Request extends Bundle {
   }
 }
 
-/** A request is held until its response is consumed. Stage the end address,
+/** Hold the request through classification and issue. Stage the end address,
   * region decode, slot bounds, and batch mask before issuing any AXI request.
   */
-class RingAccess(req: Request, qs: Vec[RingConfig]) {
+class RingAccess(req: Request, qs: Vec[RingConfig], write: Boolean) {
   val end = RegNext(req.end)
   val burst = RegNext(req.validBurst)
   val group = RegNext(qs(1).overlaps(req.addr, end))
   val hit = group || RegNext(qs(0).overlaps(req.addr, end))
   val q = qs(group)
   val tx = RegNext(q.tx)
-  val valid = RegNext(req.index === 0.U && req.source === q.device &&
+  val valid = RegNext((if (write) q.writable else q.readable) && req.index === 0.U && req.source === q.device &&
     q.base <= req.addr && end <= q.end && req.addr(3, 0) === 0.U && end(3, 0) === 0.U)
   val slot = RegNext(((req.addr - q.base) >> 4)(8, 0))
   val first = Cat(tx, slot)
@@ -98,9 +102,11 @@ object Descriptor {
 class Metadata extends Bundle {
   val base = UInt(64.W)
   val length = UInt(16.W)
-  val generation = UInt(32.W)
+  val read = Bool()
+  val write = Bool()
+  val reserved = UInt(46.W)
   def end: UInt = base +& length
-  def covers(lo: UInt, hi: UInt): Bool = lo < hi && base <= lo && hi <= end
-  def coversBeats(addr: UInt, firstEnd: UInt, lastStart: UInt): Bool =
-    length.orR && addr < end && firstEnd > base && lastStart < end
+  def permitsWrite(lo: UInt, hi: UInt): Bool = write && lo < hi && base <= lo && hi <= end
+  def permitsRead(addr: UInt, firstEnd: UInt, lastStart: UInt): Bool =
+    read && length.orR && addr < end && firstEnd > base && lastStart < end
 }

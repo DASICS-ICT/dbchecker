@@ -12,10 +12,10 @@ class TestModel(unittest.TestCase):
                 a = 0x200080 if q.kind == RX else 0x300080
                 pointer = a + index(q.kind, 0) * LIMIT
                 desc = descriptor(q.kind, a, 64)
-                for _ in range(2):
-                    encoded = m.fetch(42, q.base, desc)
-                    self.assertEqual(encoded, pointer.to_bytes(8, 'little') + desc[8:])
-                self.assertEqual(m.generation[q.kind, 0], 1)
+                encoded = m.fetch(42, q.base, desc)
+                self.assertEqual(encoded, pointer.to_bytes(8, 'little') + desc[8:])
+                with self.assertRaisesRegex(Fault, '3'):
+                    m.fetch(42, q.base, desc)
                 self.assertEqual(m.data(42, pointer, 64, q.kind == RX), a)
                 keys = m.complete(42, q.base, done(q.kind))
                 self.assertIsNone(m.data(42, pointer, 1, q.kind == RX))
@@ -28,7 +28,7 @@ class TestModel(unittest.TestCase):
     def test_conflicts(self):
         m = Checker(*rings())
         desc = descriptor(RX, 0x200080, 0)
-        for data, error in [(desc + descriptor(RX, 0x100000, 0), 6), (descriptor(RX, LIMIT-1, 0), 2),
+        for data, error in [(descriptor(RX, LIMIT-1, 0), 2),
                             (descriptor(RX, 0x110000, 0), 6)]:
             with self.assertRaisesRegex(Fault, str(error)):
                 m.fetch(42, 0x100000, data)
@@ -38,7 +38,16 @@ class TestModel(unittest.TestCase):
             m.fetch(42, 0x100000, descriptor(RX, 0x210000, 0))
         m.response(m.complete(42, 0x100000, done(RX)))
         m.fetch(42, 0x100000, desc)
-        self.assertEqual(m.generation[RX, 0], 2)
+        self.assertEqual(m.data(42, LIMIT + 0x200080, 64, True), 0x200080)
+
+    def test_prefix_commit(self):
+        m = Checker(*rings())
+        good = descriptor(RX, 0x200080, 0)
+        with self.assertRaisesRegex(Fault, '6'):
+            m.fetch(42, 0x100000, good + descriptor(RX, 0x100000, 0) + good)
+        self.assertEqual(list(m.entries), [(RX, 0)])
+        self.assertTrue(m.entries[RX, 0].write)
+        self.assertFalse(m.entries[RX, 0].read)
 
     def test_shared_mappings(self):
         m = Checker(*rings())

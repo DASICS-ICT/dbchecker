@@ -30,7 +30,8 @@ class Ring:
 class Grant:
     base: int
     length: int
-    generation: int
+    read: bool
+    write: bool
 
     @property
     def end(self):
@@ -53,7 +54,6 @@ class Checker:
                        for q in enabled for t in enabled)):
             raise Fault(1)
         self.entries = {}
-        self.generation = {}
         self.closing = set()
         self.denied = 0
 
@@ -67,11 +67,12 @@ class Checker:
 
     def fetch(self, source, addr, data):
         q, keys = self.slots(source, addr, len(data))
-        candidates = {}
+        if any(key in self.closing for key in keys):
+            raise BlockingIOError
+        if any(key in self.entries for key in keys):
+            raise Fault(3)
         result = bytearray(data)
         for i, key in enumerate(keys):
-            if key in self.closing:
-                raise BlockingIOError
             pos = 16 * i
             base, cmd, aux = unpack('<QII', data[pos:pos + 16])
             size = q.capacity if q.kind == RX else cmd & 65535
@@ -79,18 +80,10 @@ class Checker:
                     or (q.kind == TX and (not 0 < size <= 1514
                         or cmd >> 16 != 0x2b30 or aux != size << 14))):
                 raise Fault(2)
-            if key in self.entries:
-                old = self.entries[key]
-                if (old.base, old.length) != (base, size):
-                    raise Fault(3)
-            else:
-                if any(r.base < base + size and base < r.end for r in self.rings.values()):
-                    raise Fault(6)
-                candidates[key] = Grant(base, size, self.generation.get(key, 0) + 1)
+            if any(r.base < base + size and base < r.end for r in self.rings.values()):
+                raise Fault(6)
+            self.entries[key] = Grant(base, size, q.kind == TX, q.kind == RX)
             result[pos+6:pos+8] = pack('<H', index(*key))
-        self.entries.update(candidates)
-        for key, grant in candidates.items():
-            self.generation[key] = grant.generation
         return bytes(result)
 
     def data(self, source, addr, size, write, beat=1):
@@ -98,7 +91,7 @@ class Checker:
         kind = RX if write else TX
         entry = next((v for key, v in self.entries.items()
                       if key[0] == kind and tag == index(*key) and key not in self.closing), None)
-        if entry and source == self.rings[kind].source and size > 0:
+        if entry and (entry.write if write else entry.read) and source == self.rings[kind].source and size > 0:
             if write:
                 if entry.base <= base and base + size <= entry.end:
                     return base
